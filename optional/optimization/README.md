@@ -1,6 +1,6 @@
-# Millforge optimization 0.1.1
+# Millforge optimization 0.1.2
 
-Optional finite profile optimization for Millforge 0.2.1 and Pi 1.4.0. Base
+Optional finite profile optimization for Millforge 0.2.2 and Pi 1.4.0. Base
 commands, builds and retained profiles work without this package.
 
 The fixed method runs baseline, general proposal, domain proposal, general probe,
@@ -30,14 +30,13 @@ reasoning stays omitted. SDK usage preserves nulls and reported provenance;
 OAuth billing remains unknown. Search expense and ordinary execution are
 separate. Library promotion requires fresh paired validation and scoped evidence.
 
-New `prepare` and `run` require campaign v2 and base 0.2.1. Historical
-campaigns retain their original base and optimizer provenance. For readback of a
-0.2.0 campaign, invoke `millforge-optimize` directly with `--base-bin` set to the
-original captured base CLI. The CLI and installation tree must match the
-campaign digests. Historical v1 inspect, candidate, assess and adopt keep their
-original meaning for the native target. Campaign v2 selects a complete `target`
-tuple for the baseline and probes. Both tuples use `millforge-request/v1`,
-binding version 2 and Pi 1.4.0.
+`prepare`, `run`, `candidate` and `adopt` require campaign v2 and a verified
+Millforge 0.2.2 installation. The base CLI and npm prefix tree must match the
+campaign digests. The installed package manifest must report the captured
+version. For `inspect` or evidence-only `assess` of a 0.2.0 or 0.2.1 campaign,
+invoke `millforge-optimize` directly with the original captured `--base-bin`.
+Campaign v2 selects a complete `target` tuple for the baseline and probes. Both
+tuples use `millforge-request/v1`, binding version 2 and Pi 1.4.0.
 
 | Target | Profile | Capture | Trace | Result |
 | --- | --- | --- | --- | --- |
@@ -59,14 +58,14 @@ description and constrained-sampling digests. The reported tool total includes
 wrapper and nested starts once each.
 
 O3-C2 has bounded offline Linux acceptance with a loopback fake model and
-injected protection peers. Codemode dispatch requires test-scope dependencies
-and a test-scope qualification receipt. The production CLI refuses Codemode
-`run` before worker, broker or claim effects. Protected deployment remains
-unqualified. Public `prepare`, `candidate`, `inspect`, `assess` and owner-approved
-task-specific `adopt` support offline artifacts. Assessment and adoption require
-test-scope evidence. Set the campaign's `library` to `null` and leave reuse
-evidence empty.
-The ordinary base CLI can validate and run the adopted profile directly.
+injected protection peers. Codemode test dispatch requires test-scope
+dependencies and qualification. The production CLI admits `prepare` and `run`
+for the bounded scripted Codemode baseline with base 0.2.2 and optimizer 0.1.2.
+The operator supplies protected deployment authority and qualification.
+Deployed Codemode `candidate` and `adopt` remain disabled. Public `inspect` and
+`assess` verify records against their captured base, optimizer and layout.
+Keep the campaign's `library` set to `null` and reuse evidence empty.
+The ordinary base CLI can validate and run previously adopted profiles directly.
 
 If execution stopped after writing the start record and before retaining
 qualification, `inspect` verifies the start and work-map identities and reports

@@ -1,6 +1,6 @@
 {
   "name": "@millrace-ai/millforge-optimization",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "Finite optional Millforge profile optimization",
   "type": "module",

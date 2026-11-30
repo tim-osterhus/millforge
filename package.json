@@ -1,6 +1,6 @@
 {
   "name": "@millrace-ai/millforge",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Portable Millforge profiles and offline invocation records",
   "type": "module",
   "license": "Apache-2.0",
@@ -10,7 +10,7 @@
     "dist/node/src/",
     "profiles/",
     "docs/pi-runtime.md",
-    "bundles/millrace-ai-millforge-optimization-0.1.1.tgz",
+    "bundles/millrace-ai-millforge-optimization-0.1.2.tgz",
     "THIRD_PARTY_NOTICES.md",
     "LICENSE",
     "README.md"

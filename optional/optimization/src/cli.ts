@@ -15,7 +15,7 @@ export async function main(args:string[],write:(s:string)=>void=s=>process.stdou
  if(args.length===1&&args[0]==='protocol'){write(JSON.stringify(protocol)+'\n');return 0;}
  const controller=new AbortController(),stop=():void=>controller.abort();process.on('SIGINT',stop);process.on('SIGTERM',stop);
  try{const [command,...rest]=args;const commands:Record<string,string[]>={prepare:['--campaign','--output'],run:['--campaign','--approval'],candidate:['--campaign','--proposal','--output'],assess:['--campaign','--evidence','--output'],adopt:['--campaign','--report','--approval','--destination'],inspect:['--campaign']};const required=commands[command??''];if(!required)fail('expected prepare/run/candidate/assess/adopt/inspect or protocol');const options:Record<string,string>=Object.create(null);for(let i=0;i<rest.length;i++){const key=rest[i]!;if(![...required,'--base-bin'].includes(key)||options[key]!==undefined)fail('unknown/repeated option');const value=rest[++i];if(!value||value.startsWith('--'))fail('option value required');options[key]=value;}for(const key of [...required,'--base-bin'])if(!options[key])fail('missing '+key);const base=await fs.realpath(absolute(options['--base-bin'])),deps=productionDependencies(controller.signal);let result:unknown;
-  const deployment=deploymentPaths(await fs.realpath(fileURLToPath(import.meta.url)));
+  const deployment=deploymentPaths(await fs.realpath(fileURLToPath(import.meta.url)))??deps.codemodeDeployment;
   if(deployment)deps.codemodeDeployment=deployment;
   if(command==='prepare')result=await prepareCampaign(options['--campaign']!,options['--output']!,base,deps);
   else{if(command==='run'){const captured=await json(path.join(options['--campaign']!,'campaign.json'));if(captured.base.cli_path!==base)fail('base CLI mismatch');const run=await runCampaign(options['--campaign']!,options['--approval']!,deps);write(canonical(run)+'\n');return run.exit;}if(command==='inspect')result=await inspectCapturedCampaign(options['--campaign']!,base,deps);
@@ -23,7 +23,7 @@ export async function main(args:string[],write:(s:string)=>void=s=>process.stdou
     const readback=command==='assess'
      ? (dir:string,c:Obj)=>verifyCodemodeAssessmentScope(dir,c,options['--evidence']!,deployment)
      : async(dir:string)=>{if(dir===deployment?.campaign)fail('protected Codemode admits only baseline validation and readback');};
-    const loaded=await loadCampaign(options['--campaign']!,base,deps,undefined,readback);
+    const loaded=await loadCampaign(options['--campaign']!,base,deps,undefined,readback,command!=='assess');
     switch(command){
      case'candidate':result=await candidateCommand(loaded,options['--proposal']!,options['--output']!,deps);break;
      case'assess':result=await assessCommand(loaded,options['--evidence']!,options['--output']!,deps);break;

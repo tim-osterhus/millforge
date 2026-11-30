@@ -2,11 +2,11 @@
 
 Millforge is a Node.js host for portable Pi profiles and finite agent invocations. It captures the effective configuration and public records so an operator can inspect a run. `@millrace-ai/millforge` requires Node 22.19.0 or newer and pins Pi packages to 1.4.0.
 
-Install Millforge and validate the included generate profile without contacting a model endpoint.
+Install Millforge 0.2.2 and validate the included generate profile without contacting a model endpoint.
 
 ```sh
 prefix="$HOME/.local/millforge"
-npm install --prefix "$prefix" @millrace-ai/millforge@0.2.1
+npm install --prefix "$prefix" @millrace-ai/millforge@0.2.2
 "$prefix/node_modules/.bin/millforge" profile validate "$prefix/node_modules/@millrace-ai/millforge/profiles/generate"
 ```
 
@@ -41,6 +41,12 @@ installed kernel proof used CPython 3.12.14 and a scripted loopback endpoint.
 The sidecar ships as a separate GitHub release asset. Ordinary Millforge commands
 require only the Node package. See the [Python R1 setup](docs/pi-runtime.md#profile-v4-optional-python-r1).
 
+Optional profiles can give the kernel selected context as data. A separate
+profile allows one model query from an active cell. The installed R2 proof uses
+a real kernel and a scripted peer on Linux x86-64. Use the
+[Python query guide](docs/pi-runtime.md#profile-v6-and-one-python-model-query)
+for the route and admission limits.
+
 ## Optional codemode
 
 Profile v3 opts an agent into Pi 1.4.0 codemode with `capabilities: {"extensions":["pi-codemode/v1"],"packages":[]}`. Select at least one native tool. Pi runs JavaScript that can call only those native tools. Millforge records the effective declarations, nested calls, joins and shared budgets in capture, trace and result v4. Existing profiles keep their record families.
@@ -48,13 +54,12 @@ Profile v3 opts an agent into Pi 1.4.0 codemode with `capabilities: {"extensions
 The host fixes `models:false`, mode `on`, `inlineBudget:3000` and one worker. The original parent/run deadline includes worker and nested-queue waiting. Retained text and all spill/image bytes share the tool-output ceiling. These controls do not impose hard CPU, process-memory or peak-disk quotas. Store/load lasts within one invocation. See [Pi runtime](docs/pi-runtime.md#profile-v3-optional-codemode) for exact selection and route limits.
 
 Codemode has bounded offline Linux evidence through actual Pi and QuickJS.
-The optimizer also passed a single protected scripted Codemode baseline in an
-isolated Debian 13 Hyper-V guest. New deployments require their own protection
-measurements and exact operator authority.
+Harness² can prepare and run a bounded scripted Codemode baseline with the
+matching optimizer and a protected deployment. See the [deployment requirements](docs/pi-runtime.md#protected-codemode-deployment).
 
 ## Optional optimization
 
-Millforge 0.2.1 includes the optimizer 0.1.1 archive as an inert file.
+Millforge 0.2.2 includes the optimizer 0.1.2 archive as an inert file.
 Install the archive explicitly to use `millforge optimize` for finite Harness²
 campaigns. Campaigns require operator approval, and adoption requires separate
 approval. See [optimizer installation and protected deployment](docs/pi-runtime.md#optional-optimizer).

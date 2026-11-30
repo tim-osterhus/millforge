@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2
+
+- Add Python context-as-data in profile v5 and one host-mediated query in profile v6. On Linux, profile v5 uses the context sidecar with admission v2. Profile v6 uses the R2 query sidecar with admission v3.
+- Inspect v6 and v7 capture, trace and result records offline. Preserve readback for earlier profiles and records.
+- Bundle optimizer 0.1.2 for explicit install. Protected Codemode admits the bounded scripted baseline with its matching 0.2.2 base and deployment authority.
+
 ## 0.2.1 - 2026-11-24
 
 - Write Millforge 0.2.1 in new invocation captures and retain inspection of saved 0.2.0 records.

@@ -26,14 +26,14 @@ jobs:
       - name: Pack and smoke the installed npm artifact
         run: |
           printf '%s  %s\n' \
-            '160c6cb8919f75b24c75a9baa9f502802b715f259cdc5a01ae124d5d872d4f44' \
-            'bundles/millrace-ai-millforge-optimization-0.1.1.tgz' |
+            '2e5e59e937ae392a55d15edc2fe3c8250f15d006fafb3e27ac13df88db371156' \
+            'bundles/millrace-ai-millforge-optimization-0.1.2.tgz' |
             sha256sum --check --strict -
           artifact=$(npm pack --quiet --ignore-scripts --pack-destination "$RUNNER_TEMP")
           prefix="$RUNNER_TEMP/millforge-installed"
           npm install --prefix "$prefix" --omit=dev --ignore-scripts --no-audit --no-fund "$RUNNER_TEMP/$artifact"
           package="$prefix/node_modules/@millrace-ai/millforge"
-          test -f "$package/bundles/millrace-ai-millforge-optimization-0.1.1.tgz"
+          test -f "$package/bundles/millrace-ai-millforge-optimization-0.1.2.tgz"
           test ! -e "$prefix/node_modules/.bin/millforge-optimize"
           "$prefix/node_modules/.bin/millforge" profile validate "$package/profiles/generate"
 

@@ -13,7 +13,10 @@ import {createBinding} from './bindings.js';
 import {millforgeVersion,piVersion} from './versions.js';
 import {CodemodeGuard,assertCodemodeRoots,codemodeDeclarations,materializeCodemode} from './codemode-host.js';
 import {pythonObservationLimit,pythonToolName,pythonToolSchema,validatePythonArguments} from './contracts-v5.js';
-import {loadPythonAdmission,PythonActionObserver,PythonBridge} from './python-r1-host.js';
+import {contextBridgeProtocol,contextPrompt,describeContext,type PreloadProblem} from './contracts-v6.js';
+import {queryBridgeProtocol, queryDiagnostic, requestQuery} from './contracts-v7.js';
+import {digest,type QueryStop} from './python-query-runtime.js';
+import {failedCell,loadPythonAdmission,PythonActionObserver,PythonBridge,type PythonQueryFrame,type PythonQueryControl} from './python-r1-host.js';
 const delay=(ms:number):Promise<void>=>new Promise(resolve=>setTimeout(resolve,ms));
 function alive(pid:number):boolean{try{process.kill(-pid,0);return true;}catch(error){if((error as NodeJS.ErrnoException).code==='ESRCH')return false;throw error;}}
 function signalGroup(child:ChildProcess,signal:NodeJS.Signals):void{if(child.pid)try{process.kill(-child.pid,signal);}catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;}}
@@ -67,7 +70,12 @@ async function temporaryFiles(root:string):Promise<string[]>{
 }
 export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCredential?:()=>Promise<string|undefined>):Promise<WorkerReply>{
   const started=performance.now(),deadline=started+Number(BigInt(input.deadlineNs)-process.hrtime.bigint())/1e6,loaded=await loadProfile(input.profileDir),limits=tightenLimits(loaded.profile,input.request.limits);
-  const python=loaded.profile.schema==='millforge-profile/v4'?await loadPythonAdmission(input.python?.manifest):undefined;
+  const query=loaded.profile.schema==='millforge-profile/v6';
+  const context=query||loaded.profile.schema==='millforge-profile/v5'?describeContext(input.request.context):undefined;
+  const bridgeProtocol=query?queryBridgeProtocol:context?contextBridgeProtocol:'inline/v1';
+  const python=loaded.profile.schema==='millforge-profile/v4'||context
+    ?await loadPythonAdmission(input.python?.manifest,bridgeProtocol)
+    :undefined;
   if(python){
     if(!input.python||input.python.sha256!==python.capture.admission_sha256)refuse('Python R1 admission changed before capture','UNSUPPORTED_CAPABILITY');
     const scratch=input.python.scratch,stat=await fs.lstat(scratch);
@@ -78,9 +86,42 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
   if(process.env.PI_OFFLINE!=='1'||process.env.PI_CODING_AGENT_DIR!==path.join(input.dir,'pi')||process.env.TMPDIR!==path.join(input.dir,'tmp'))refuse('worker environment was not prepared','UNSUPPORTED_CAPABILITY');
   if(codemode&&(process.env.PI_CODEMODE_MAX_WORKERS!=='1'||process.env.HOME!==path.join(input.dir,'pi')||process.env.TMP!==process.env.TMPDIR||process.env.TEMP!==process.env.TMPDIR))refuse('codemode worker environment was not prepared','UNSUPPORTED_CAPABILITY');
   await verifyExecutables(input.tools,process.env.PATH??'');if(signal.aborted)refuse('cancelled before Pi load','CANCELLED');
-  const controller=new AbortController();const cancel=():void=>{if(codemode||python)problem??=new MillforgeError('CANCELLED','invocation cancelled');controller.abort();};signal.addEventListener('abort',cancel,{once:true});
-  const deadlineTimer=setTimeout(()=>{if(codemode||python)problem??=new MillforgeError('TIMEOUT','work deadline expired');controller.abort();},Math.max(0,deadline-performance.now()));
+  const controller=new AbortController();
   let trace:TraceWriter|undefined,session:AgentSession|undefined,processes:OwnedProcesses|undefined,problem:MillforgeError|undefined,output:Json=null,domain:string|null=null,tools=0,outputBytes=0,toolBytes=0,settled=false,idle=true,toolClosed=true;
+  let queryStop:QueryStop|undefined;
+  let cellClock:{cell:number;child?:number}|undefined;
+  const queryFailure=(reason:string):void=>{
+    problem??=new MillforgeError(queryDiagnostic(reason),'Python query stopped: '+reason);
+  };
+  const observeStop=(fallback?:QueryStop):QueryStop|undefined=>{
+    if(queryStop||problem)return queryStop;
+    const timers=[
+      {at:cellClock?.cell??Infinity,origin:'cell_deadline'},
+      {at:cellClock?.child??Infinity,origin:'child_deadline'},
+      {at:deadline,origin:'work_deadline'},
+    ] as const;
+    const now=performance.now();
+    // Stable order breaks equal deadlines as cell, child, then work.
+    const expired=[...timers].sort((a,b)=>a.at-b.at).find(timer=>now>=timer.at);
+    queryStop=expired?{problem:'TIMEOUT',stop_origin:expired.origin}:signal.aborted
+      ?{problem:'CANCELLED',stop_origin:'operator'}:fallback;
+    if(queryStop){
+      queryFailure(queryStop.problem);
+      controller.abort();
+    }
+    return queryStop;
+  };
+  const cancel=():void=>{
+    if(query){observeStop({problem:'CANCELLED',stop_origin:'operator'});return;}
+    if(codemode||python)problem??=new MillforgeError('CANCELLED','invocation cancelled');
+    controller.abort();
+  };
+  signal.addEventListener('abort',cancel,{once:true});
+  const deadlineTimer=setTimeout(()=>{
+    if(query){observeStop({problem:'TIMEOUT',stop_origin:'work_deadline'});return;}
+    if(codemode||python)problem??=new MillforgeError('TIMEOUT','work deadline expired');
+    controller.abort();
+  },Math.max(0,query?Math.ceil(deadline-performance.now()):deadline-performance.now()));
   let guard:CodemodeGuard|undefined;let declarations:Obj={};
   const pythonObserver=python?new PythonActionObserver():undefined;
   const pythonBridge=python?new PythonBridge(python,input.request.workspace!,input.python!.scratch,controller.signal):undefined;
@@ -114,25 +155,144 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
       if(!authorized||authorized.id!==callId||authorized.code!==validatePythonArguments(value).code||pending.size||seen.has(callId)){
         refuse('Python execute lacks one matching native permit','INVALID_FINISH');
       }
+      if(query&&observeStop())throw problem;
       if(controller.signal.aborted||performance.now()>=deadline)refuse('Python cell admission closed','TIMEOUT');
       if(tools>=limits.tool_calls)refuse('Python cell call limit reached','LIMIT_EXHAUSTED');
       if(!trace)refuse('Python cell before capture','IO_ERROR');
       const display=Math.min(pythonObservationLimit,limits.tool_output_bytes-toolBytes);
       // Six encoded JSON bytes per UTF-8 byte plus room for the end record metadata.
-      trace.append('tool_start',{call_id:callId,name:pythonToolName,arguments:{code:authorized.code}},1024+6*display);
+      const cellEndReserve=(query?2048:1024)+6*display;
+      const queryReserve=query?requestQuery.query_trace_reserve_bytes:0;
+      const preloadFirst=context!==undefined&&tools===0;
+      trace.append('tool_start',{call_id:callId,name:pythonToolName,arguments:{code:authorized.code}},
+        cellEndReserve+queryReserve+(preloadFirst?1024:0));
       tools++;seen.add(callId);pending.add(callId);
-      const result=await pythonBridge!.run(callId,authorized.code,display,Math.min(deadline,performance.now()+limits.tool_timeout_seconds*1000));
-      const {problem:bridgeProblem,...details}=result;
+      const toolDeadline=performance.now()+limits.tool_timeout_seconds*1000;
+      const cellDeadline=Math.min(deadline,toolDeadline);
+      if(query)cellClock={cell:toolDeadline};
+      let preloadProblem:PreloadProblem|null=null;
+      if(preloadFirst){
+        const receipt=await pythonBridge!.preload(callId,input.request.context,context.inventory_sha256,cellDeadline);
+        const workStop=(problem as MillforgeError|undefined)?.code;
+        preloadProblem=receipt.problem==='CANCELLED'&&workStop==='TIMEOUT'?'TIMEOUT':receipt.problem;
+        // A settlement receipt may follow cancellation. Keep space for the cell end and invocation closure.
+        trace.append('context_preload',{call_id:callId,...receipt,problem:preloadProblem},cellEndReserve+queryReserve);
+      }
+      const stopped=(problem as MillforgeError|undefined)?.code;
+      const beforeCell=preloadProblem??(controller.signal.aborted?(stopped==='TIMEOUT'?'TIMEOUT':'CANCELLED'):
+        performance.now()>=cellDeadline?'TIMEOUT':undefined);
+      const queryBinding=binding?.query;
+      const queryId=queryBinding&&!queryBinding.ledger.used?tools:null;
+      let childStarted=false,childRunning=false,childAccepted=false,refusalRecorded=false;
+      let cellProblem:string|null=null;
+      const refuseQuery=(reason:string,side:'host'|'bridge',id:number|null=queryId):null=>{
+        cellProblem??=reason;
+        trace!.append('query_refused',{call_id:callId,query_id:id,side,problem:reason},cellEndReserve);
+        refusalRecorded=true;
+        queryFailure(reason);
+        return null;
+      };
+      const onQuery=async(frame:PythonQueryFrame,control:PythonQueryControl):Promise<string|null>=>{
+        const stop=observeStop();
+        if(stop)return refuseQuery(stop.problem,'host');
+        if(problem||queryBinding!.failure())return refuseQuery('INVOCATION_FAILED','host');
+        if(queryBinding!.ledger.active)return refuseQuery('OVERLAP','host');
+        if(!pending.has(callId)||frame.call_id!==callId||frame.execute_id!==control.executeId||frame.query_id!==queryId)
+          return refuseQuery('CELL_AUTHORITY','host');
+        const reserved=queryBinding!.ledger.reserve(frame.prompt);
+        if(reserved.problem)return refuseQuery(reserved.problem,'host');
+        const modelMs=limits.model_timeout_seconds*1000;
+        const effective=Math.min(toolDeadline,deadline-modelMs);
+        const payload:Obj={call_id:callId,query_id:queryId,execute_id:frame.execute_id,stdin_id:frame.stdin_id,
+          attempt:reserved.ordinal,prompt_bytes:bytes(frame.prompt),prompt_sha256:digest(frame.prompt)};
+        let timeout=0,childDeadline=0;
+        try{
+          trace!.append('query_start',payload,cellEndReserve,queryReserve,()=>{
+            if(observeStop())throw problem;
+            const now=performance.now();
+            timeout=Math.floor(Math.min(modelMs,effective-now));
+            if(timeout<1)throw new MillforgeError('LIMIT_EXHAUSTED','TIME_RESERVE');
+            childDeadline=now+modelMs;
+          });
+        }catch(error){
+          if(queryStop)return refuseQuery(queryStop.problem,'host');
+          if(error instanceof MillforgeError&&error.code==='TRACE_LIMIT')return refuseQuery('TRACE_RESERVE','host');
+          if(error instanceof MillforgeError&&error.message==='TIME_RESERVE')return refuseQuery('TIME_RESERVE','host');
+          throw error;
+        }
+        childStarted=true;
+        // The cell owns a tie. Flooring the SDK timeout must not make a cell-bound stop a child stop.
+        const childTimerWins=childDeadline<effective;
+        cellClock={cell:effective,...(childTimerWins?{child:childDeadline}:{})};
+        control.setDeadline(effective);
+        const timer=childTimerWins?setTimeout(()=>{observeStop({problem:'TIMEOUT',stop_origin:'child_deadline'});},
+          Math.max(0,Math.ceil(childDeadline-performance.now()))):undefined;
+        childRunning=true;
+        try{
+          const child=await queryBinding!.executeChild({prompt:frame.prompt,reserved,timeout,signal:control.signal,
+            checkStop:observeStop,replyFits:control.replyFits,onFailure:reason=>{cellProblem??=reason;queryFailure(reason);}});
+          const {text,observations,...receipt}=child;
+          trace!.append('query_end',{call_id:callId,query_id:queryId,attempt:reserved.ordinal,...observations,
+            ...receipt,usage:receipt.usage as unknown as Json,reply_bytes:text===null?null:bytes(text),
+            reply_sha256:text===null?null:digest(text)},cellEndReserve);
+          childAccepted=text!==null;
+          return text;
+        }finally{
+          childRunning=false;
+          if(timer)clearTimeout(timer);
+          if(cellClock)delete cellClock.child;
+        }
+      };
+      const onStop=(code:'CANCELLED'|'TIMEOUT'|'TOOL_ERROR'):void=>{
+        if(code==='TIMEOUT')observeStop({problem:'TIMEOUT',stop_origin:'cell_deadline'});
+        else if(code==='CANCELLED')observeStop({problem:'CANCELLED',stop_origin:'operator'});
+        else if(childRunning&&!observeStop()){
+          cellProblem??='NATIVE_INCOMPLETE';queryFailure(cellProblem);
+        }
+      };
+      if(query)observeStop();
+      const result=beforeCell&&preloadFirst?failedCell(beforeCell,'not_sent'):
+        await pythonBridge!.run(callId,authorized.code,display,cellDeadline,query?{id:queryId,onQuery,onStop}:undefined);
+      const {problem:bridgeProblem,query:transport,...details}=result;
+      let queryReceipt:Obj|undefined;
+      if(query){
+        if(bridgeProblem==='TIMEOUT')observeStop({problem:'TIMEOUT',stop_origin:'cell_deadline'});
+        else observeStop();
+        const reported=transport?.bridge?.problem??transport?.problem??null;
+        if(!queryStop&&!childStarted&&!refusalRecorded&&reported&&['UNEXPECTED_STDIN','STDIN_WIRE_LIMIT','QUERY_USED','PROMPT_BOUNDS','PROTOCOL'].includes(reported))
+          refuseQuery(reported,transport?.bridge?.problem?'bridge':'host',transport?.query_id??queryId);
+        cellProblem??=queryStop?.problem??reported;
+        const delivered=childAccepted&&transport?.host_reply==='sent'&&transport.bridge?.stdin_reply==='sent';
+        if(delivered)queryBinding!.ledger.confirmDelivery();
+        const mirrors=delivered&&transport.host_nested_in===transport.bridge!.nested_out&&transport.host_nested_out===transport.bridge!.nested_in;
+        if(childAccepted&&!cellProblem&&(!mirrors||details.dispatch!=='sent'||bridgeProblem))
+          cellProblem=delivered?'PROTOCOL':'REPLY_HANDOFF';
+        if(cellProblem)queryFailure(cellProblem);
+        queryReceipt={query_id:transport?.query_id??null,execute_id:transport?.execute_id??null,
+          host_reply:transport?.host_reply??'not_sent',host_nested_in:transport?.host_nested_in??0,
+          host_nested_out:transport?.host_nested_out??0,bridge:transport?.bridge as unknown as Json??null,
+          problem:cellProblem,stop_origin:queryStop?.problem===cellProblem?queryStop.stop_origin:null};
+        if(childAccepted&&!cellProblem&&mirrors){
+          if(details.status==='completed'&&details.cell_settled)queryBinding!.ledger.reserveFinalRoot();
+          else {
+            problem??=new MillforgeError('TOOL_ERROR','Python cell failed after the query handoff');
+            controller.abort();
+          }
+        }
+      }
       // The work timer can assign the problem while the bridge is settling.
       const stopCode=(problem as MillforgeError|undefined)?.code;
-      const status=stopCode==='TIMEOUT'&&details.status==='cancelled'?'timeout':details.status;
-      emitEnd({call_id:callId,...details,status});pending.delete(callId);finishedPythonCall=callId;
+      const status=stopCode==='TIMEOUT'&&(query||details.status==='cancelled')?'timeout':
+        query&&stopCode==='CANCELLED'?'cancelled':query&&cellProblem?'failed':details.status;
+      emitEnd({call_id:callId,...details,status,...(queryReceipt?{query:queryReceipt}:{})});
+      pending.delete(callId);finishedPythonCall=callId;cellClock=undefined;
+      if(query&&problem)throw problem;
       if(bridgeProblem)refuse('Python bridge stopped before cell settlement',bridgeProblem);
       return {content:[{type:'text' as const,text:details.text}],details:{},isError:status==='failed'};
     }catch(error){problem??=publicError(error);controller.abort();throw problem;}
   };
   try{
-    binding=await createBinding({profile:loaded.profile,limits,signal:controller.signal,deadline,onTrace:emit,profileDigest:loaded.digest,...(pythonObserver?{pythonObserver}:{}),...(getCredential?{getCredential:async()=>{const value=await getCredential();if(value===undefined)delete input.credential;else input.credential=value;return value;}}:{}),...(input.authHome?{authHome:input.authHome}:{}),...(input.credential===undefined?{}:{credential:input.credential})});
+    binding=await createBinding({profile:loaded.profile,limits,signal:controller.signal,deadline,onTrace:emit,profileDigest:loaded.digest,...(query?{queryRootAllowed:()=>{observeStop();return !problem&&pending.size===0;}}:{}),...(pythonObserver?{pythonObserver}:{}),...(getCredential?{getCredential:async()=>{const value=await getCredential();if(value===undefined)delete input.credential;else input.credential=value;return value;}}:{}),...(input.authHome?{authHome:input.authHome}:{}),...(input.credential===undefined?{}:{credential:input.credential})});
     if(successor)run=await publishPreparedInputs(run);
     let prompt=loaded.profile.instructions,schemas:{name:string;sha256:string}[]=[],names:string[]=[];
     if(loaded.profile.mode==='agent'){
@@ -157,6 +317,8 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
       if(pythonObserver)session.agent.beforeToolCall=async(ctx,s)=>{
         try{
           if(problem)throw problem;
+          if(query&&observeStop())throw problem;
+          if(binding?.query?.ledger.isFinalRoot)refuse('terminal-only root returned a tool','INVALID_FINISH');
           if(controller.signal.aborted||performance.now()>=deadline)refuse('tool deadline reached','TIMEOUT');
           const result=await nativeBefore?.(ctx,s);
           if(result?.block)return result;
@@ -188,29 +350,34 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
         }
       }catch(error){if(codemode||python)problem??=publicError(error);else problem=publicError(error);controller.abort();}});
     }else{prompt=[prompt,...loaded.profile.assets.map(a=>loaded.assets.get(a.path)!.toString('utf8'))].filter(Boolean).join('\n\n');}
-    const boundary=await finishCapture(run,{schema:python?'millforge-capture/v5':codemode?'millforge-capture/v4':successor?'millforge-capture/v3':'millforge-capture/v2',request_id:input.request.request_id,profile_digest:loaded.digest,limits,cwd:input.request.workspace,resources:loaded.resources,system_prompt:prompt,tool_names:names,tool_schemas:schemas,...declarations,...(python?{python:python.capture}:{}),binding:binding.binding,...(loaded.profile.schema==='millforge-profile/v1'?{credential_env:loaded.profile.model.credential_env}:{runtime_guards:currentRuntimeGuards}),versions:{millforge:millforgeVersion,pi:piVersion,node:process.versions.node,platform:process.platform},external_tools:input.tools});
+    const boundary=await finishCapture(run,{schema:query?'millforge-capture/v7':context?'millforge-capture/v6':python?'millforge-capture/v5':codemode?'millforge-capture/v4':successor?'millforge-capture/v3':'millforge-capture/v2',request_id:input.request.request_id,profile_digest:loaded.digest,limits,cwd:input.request.workspace,resources:loaded.resources,system_prompt:prompt,tool_names:names,tool_schemas:schemas,...declarations,...(query?{request_query:requestQuery}:{}),...(context?{request_context:context,python:{...python!.capture,bridge_protocol:query?queryBridgeProtocol:contextBridgeProtocol}}:python?{python:python.capture}:{}),binding:binding.binding,...(loaded.profile.schema==='millforge-profile/v1'?{credential_env:loaded.profile.model.credential_env}:{runtime_guards:currentRuntimeGuards}),versions:{millforge:millforgeVersion,pi:piVersion,node:process.versions.node,platform:process.platform},external_tools:input.tools});
     trace=new TraceWriter(input.dir,boundary,started);emit('capture',{profile_digest:loaded.digest});
-    const abortCleanup=():void=>{void clean();};controller.signal.addEventListener('abort',abortCleanup,{once:true});
+    const abortCleanup=():void=>{
+      // The R2 exchange owns interruption and keeps reading for the correlated cell end.
+      if(!query||pending.size===0)void clean();
+    };controller.signal.addEventListener('abort',abortCleanup,{once:true});
     if(controller.signal.aborted||performance.now()>=deadline)refuse(signal.aborted?'invocation cancelled':'work deadline expired',signal.aborted?'CANCELLED':'TIMEOUT');
-    const task=[...input.request.context,input.request.task].join('\n\n');let finalText:string;
+    const task=context?contextPrompt(input.request.task,context):[...input.request.context,input.request.task].join('\n\n');let finalText:string;
     if(session){
       await session.prompt(task,{expandPromptTemplates:false});await session.waitForIdle();idle=session.isIdle;
       if(problem)throw problem;if(!settled||!idle||session.pendingMessageCount||pending.size||guard&&!guard.recordsClosed||session.agent.state.pendingToolCalls.size)refuse('session did not settle','CLOSURE_UNCERTAIN');
       const final=[...session.agent.state.messages].reverse().find(message=>message.role==='assistant') as AssistantMessage|undefined;if(!final)refuse('missing final assistant','INVALID_FINISH');binding.assertNormal(final);finalText=binding.finalText?binding.finalText(final):redact(final.content.filter(c=>c.type==='text').map(c=>c.text).join('')) as string;
     }else finalText=(await binding.generate({systemPrompt:prompt,messages:[{role:'user',content:task,timestamp:Date.now()}]})).text;
+    if(query)observeStop();
     if(problem)throw problem;if(controller.signal.aborted)refuse(signal.aborted?'invocation cancelled':'work deadline expired',signal.aborted?'CANCELLED':'TIMEOUT');
     if(!finalText.trim()||bytes(finalText)>limits.output_bytes)refuse('invalid terminal text','INVALID_TERMINAL');outputBytes=Math.max(outputBytes,bytes(finalText));
     try{output=loaded.profile.terminal.format==='text'?finalText:parseJson(finalText);domain=validateTerminal(output,{...loaded.profile,limits});}catch{refuse('terminal shape did not match','INVALID_TERMINAL');}
-  }catch(error){problem=problem??publicError(error);if(signal.aborted&&!codemode&&!python)problem=new MillforgeError('CANCELLED','invocation cancelled');else if(!codemode&&!python&&performance.now()>=deadline&&['IO_ERROR','CANCELLED','TIMEOUT','PROVIDER_ERROR'].includes(problem.code))problem=new MillforgeError('TIMEOUT','work deadline expired');controller.abort();}
+  }catch(error){problem=problem??binding?.query?.failure()??publicError(error);if(signal.aborted&&!codemode&&!python)problem=new MillforgeError('CANCELLED','invocation cancelled');else if(!codemode&&!python&&performance.now()>=deadline&&['IO_ERROR','CANCELLED','TIMEOUT','PROVIDER_ERROR'].includes(problem.code))problem=new MillforgeError('TIMEOUT','work deadline expired');controller.abort();}
   finally{clearTimeout(deadlineTimer);signal.removeEventListener('abort',cancel);await clean();}
   if(!trace||!binding){const failure=problem??new MillforgeError('IO_ERROR','capture was not established');if(successor){await fs.rm(path.join(input.dir,'profile'),{recursive:true,force:true});await fs.rm(path.join(input.dir,'request.json'),{force:true});await fs.writeFile(path.join(input.dir,'diagnostic.json'),JSON.stringify({schema:'millforge-admission-diagnostic/v1',request_id:input.request.request_id,code:failure.code,message:failure.message})+'\n',{flag:'wx',mode:0o600});}throw failure;}
   let spills:string[]=[];try{spills=await temporaryFiles(path.join(input.dir,'tmp'));if(python&&spills.length)refuse('Python run has unowned temporary files','CLOSURE_UNCERTAIN');let retained=toolBytes;for(const rel of spills){const file=path.join(input.dir,rel);if(codemode&&retained+(await fs.lstat(file)).size>limits.tool_output_bytes)refuse('retained spills exceed aggregate ceiling','OUTPUT_LIMIT');retained+=(await regularFile(file,limits.tool_output_bytes)).length;}if(retained>limits.tool_output_bytes)refuse('retained spills exceed aggregate ceiling','OUTPUT_LIMIT');}catch(error){if(codemode||python){problem??=publicError(error);if(publicError(error).code==='CLOSURE_UNCERTAIN')toolClosed=false;if(python)spills=[];}else{problem=publicError(error);toolClosed=false;}}
   if(guard&&!guard.closed)toolClosed=false;
   const closure:Closure={worker:'closed',tools:toolClosed&&pending.size===0&&(!guard||guard.recordsClosed)?'closed':'may_live',writers:'closed',inference:binding.inferenceReturned()?'response_returned':'disconnected_unknown',detached_effects:toolClosed?'none_observed':'unknown'};
-  if(!idle||!toolClosed||pending.size){problem=new MillforgeError('CLOSURE_UNCERTAIN','owned session or tool closure is uncertain');}
+  if(!idle||!toolClosed||pending.size||binding.query&&!binding.query.ledger.closed()){problem=new MillforgeError('CLOSURE_UNCERTAIN','owned session or tool closure is uncertain');}
   const status=problem?(problem.code==='CANCELLED'?'cancelled':problem.code==='TIMEOUT'?'timeout':'failed'):'completed';
   try{trace.append('terminal',{status,code:problem?.code??null});trace.append('closure',closure as unknown as Obj);}finally{trace.close();}
-  const draft:Result={schema:python?'millforge-result/v5':codemode?'millforge-result/v4':successor?'millforge-result/v3':'millforge-result/v2',request_id:input.request.request_id,profile_id:loaded.profile.profile_id,profile_digest:loaded.digest,mode:loaded.profile.mode,status,domain_outcome:problem?null:domain,output:problem?null:output,diagnostic:problem?{code:problem.code as Exclude<Code,'OPTIMIZER_UNAVAILABLE'>,message:problem.message}:null,counts:{model_requests:trace.modelStarts,tool_calls:guard?.toolCalls??tools,...(guard?{nested_tool_calls:guard.nestedCalls}:{}),input_bytes:bytes(input.request.task)+input.request.context.reduce((sum,v)=>sum+bytes(v),0),output_bytes:outputBytes,trace_bytes:trace.size,usage:binding.usage() as unknown as Json,backend_requests:null,cost:null},timing:{started_at:input.startedAt,ended_at:new Date().toISOString(),elapsed_ms:performance.now()-started},closure,artifacts:[]};
+  if(binding.query&&!binding.query.ledger.closed())refuse('owned model iteration or response reader did not join','CLOSURE_UNCERTAIN');
+  const draft:Result={schema:query?'millforge-result/v7':context?'millforge-result/v6':python?'millforge-result/v5':codemode?'millforge-result/v4':successor?'millforge-result/v3':'millforge-result/v2',request_id:input.request.request_id,profile_id:loaded.profile.profile_id,profile_digest:loaded.digest,mode:loaded.profile.mode,status,domain_outcome:problem?null:domain,output:problem?null:output,diagnostic:problem?{code:problem.code as Exclude<Code,'OPTIMIZER_UNAVAILABLE'>,message:problem.message}:null,counts:{...binding.query?.ledger.counts(),model_requests:trace.modelStarts,tool_calls:guard?.toolCalls??tools,...(guard?{nested_tool_calls:guard.nestedCalls}:{}),input_bytes:bytes(input.request.task)+input.request.context.reduce((sum,v)=>sum+bytes(v),0),output_bytes:outputBytes,trace_bytes:trace.size,usage:binding.usage() as unknown as Json,backend_requests:null,cost:null},timing:{started_at:input.startedAt,ended_at:new Date().toISOString(),elapsed_ms:performance.now()-started},closure,artifacts:[]};
   return {draft,spills};
 }
 if(process.env.MILLFORGE_WORKER==='1'&&process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){

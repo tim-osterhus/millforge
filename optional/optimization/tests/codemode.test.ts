@@ -100,7 +100,7 @@ describe('Codemode campaign and profile roles',()=>{
  it.each([['test','deployed'],['deployed','test'],['deployed','deployed']] as const)('refuses receipt scope %s and dispatch scope %s before any runtime or broker call',async(receiptScope,dispatchScope)=>{
   const f=await setup({qualificationPatch:{scope:receiptScope}}),loaded=await f.prepare();
   const deps={...f.deps,scope:dispatchScope,broker:()=>{throw Error('broker called');}};
-  await expect(runCampaign(loaded.dir,await f.approve(loaded),deps)).rejects.toThrow('requires test scope');
+  await expect(runCampaign(loaded.dir,await f.approve(loaded),deps)).rejects.toThrow(dispatchScope==='deployed'?'deployed Codemode optimization is not admitted':'requires test scope');
   expect(f.calls.some((spec:contracts.Obj)=>spec.executable===loaded.c.execution.runtime_path)).toBe(false);
   expect(f.claims.size).toBe(0);
   await expect(fs.stat(path.join(loaded.dir,'run.json'))).rejects.toMatchObject({code:'ENOENT'});

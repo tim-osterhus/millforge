@@ -1,10 +1,10 @@
 /** Ordinary owned files, captured inputs and deterministic profile materialization. */
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {type Obj,absolute,budget,canonical,campaign,checked,codemode,isV2,copyTree,directory,exact,excluded,fail,fresh,hash,id,integer,json,list,member,object,parse,read,relative,requireOptimizerScope,roleTarget,same,schema,sha,text,tree,workIds,workMap,write} from './contracts.js';
-import {type Dependencies,baseCommand,matchQualification,profile,verifyBase} from './lifecycle.js';
-import {baseVersion,protocol} from './versions.js';
-import {type DeploymentPaths,deployedAuthority,deployedWorkMap,deploymentPaths,optionalProtectedRead,protectedInput,protectedRead,verifyDeployment} from './protected-deployment.js';
+import {type Obj,absolute,budget,canonical,campaign,checked,codemode,copyTree,directory,exact,excluded,fail,fresh,hash,id,integer,json,list,member,object,parse,read,relative,requireEffectfulCampaign,requireOptimizerScope,roleTarget,same,schema,sha,text,tree,workIds,workMap,write} from './contracts.js';
+import {type Dependencies,baseCommand,deployedQualification,matchQualification,profile,verifyBase} from './lifecycle.js';
+import {protocol} from './versions.js';
+import {type DeploymentPaths,deployedAuthority,deployedBaselineMap,deployedWorkMap,deploymentPaths,optionalProtectedRead,protectedInput,protectedRead,verifyDeployment,verifyInstallation} from './protected-deployment.js';
 export interface Loaded {dir:string;c:Obj;digest:string;map:Obj;baseline:Awaited<ReturnType<typeof profile>>;proposer:Awaited<ReturnType<typeof profile>>|null;protectedCodemode?:true}
 export const resolveRef=(root:string,ref:string):string=>path.isAbsolute(ref)?ref:path.resolve(root,ref);
 export function effectiveBudget(c:Obj):number{return c.budget.elapsed_seconds*1000;}
@@ -24,7 +24,24 @@ async function copyProfile(loaded:Awaited<ReturnType<typeof profile>>,dest:strin
 export async function evaluator(c:Obj):Promise<Obj>{const root=await directory(c.task.evaluator_path);if((await tree(root)).digest!==c.task.evaluator_digest)fail('evaluator changed');const m=await json(path.join(root,'evaluator.json'));exact(m,['schema','evaluator_id','check_ids','entrypoint','files']);schema(m,'millforge-optimization-evaluator/v1');if(m.evaluator_id!==c.task.evaluator_id||!relative(m.entrypoint).endsWith('.mjs'))fail('evaluator identity');const ids=list(m.check_ids,256).map(v=>id(v));if(!ids.length||new Set(ids).size!==ids.length)fail('evaluator check IDs');const info=await tree(root);const actual=info.files.filter(f=>f.path!=='evaluator.json').map(f=>({path:f.path,sha256:f.value}));if(!same(actual,m.files)||!actual.some(f=>f.path===m.entrypoint))fail('evaluator closure mismatch');return m;}
 export async function taskInput(c:Obj,root:string):Promise<Obj>{const dir=resolveRef(root,c.task.input_dir),info=await tree(dir);if(info.digest!==c.task.input_digest)fail('task input changed');for(const f of info.files)if(f.path!=='task.json'&&!f.path.startsWith('workspace/'))fail('undeclared task input');for(const f of info.files)if(f.mode&0o111)fail('executable task input');const task=await json(path.join(dir,'task.json'));exact(task,['schema','task','context']);schema(task,'millforge-optimization-task/v1');text(task.task);for(const value of list(task.context,1024))text(value);return task;}
 export async function prepareCampaign(file:string,output:string,baseBin:string,deps:Dependencies):Promise<Loaded>{
- const authorRoot=path.dirname(path.resolve(file)),c=campaign(await json(file));if(!isV2(c))fail('new campaigns require campaign v2','UNSUPPORTED_VERSION');if(c.base.package_version!==baseVersion)fail('new campaigns require Millforge '+baseVersion,'UNSUPPORTED_VERSION');if(await fs.realpath(baseBin)!==c.base.cli_path)fail('base CLI differs');await verifyBase(c.base);
+ const authorRoot=path.dirname(path.resolve(file)),c=campaign(await json(file));
+ const paths=deps.codemodeDeployment;
+ const protectedOutput=path.resolve(output)===paths?.campaign;
+ requireEffectfulCampaign(c,deps.scope,protectedOutput);
+ if(paths&&protectedOutput){
+  await verifyInstallation(paths,path.resolve(output));
+  await protectedInput(paths,path.resolve(file),'file');
+  await protectedInput(paths,c.base.prefix_path,'directory');
+  await protectedInput(paths,c.base.cli_path,'file');
+  await protectedInput(paths,resolveRef(authorRoot,c.task.input_dir),'directory');
+  await protectedInput(paths,resolveRef(authorRoot,c.task.evaluator_path),'directory');
+  const profileFile=path.join(resolveRef(authorRoot,c.baseline.profile_path),'profile.json');
+  await protectedInput(paths,profileFile,'file');
+  deployedBaselineMap(c,await read(profileFile));
+  await deployedQualification(paths,c);
+ }
+ if(await fs.realpath(baseBin)!==c.base.cli_path)fail('base CLI differs');
+ await verifyBase(c.base,true);
  const deadline=deps.now()+effectiveBudget(c),{baseline,proposer}=await campaignProfiles(c,authorRoot,deps,deadline);
  c.task.input_dir=resolveRef(authorRoot,c.task.input_dir);c.task.evaluator_path=resolveRef(authorRoot,c.task.evaluator_path);await taskInput(c,authorRoot);await evaluator(c);const dir=await fresh(output);await fs.mkdir(path.join(dir,'profiles'));await copyProfile(baseline,path.join(dir,'profiles/baseline'));if(proposer)await copyProfile(proposer,path.join(dir,'profiles/proposer'));
  const seen=new Set<string>();for(const a of c.assets){if(seen.has(a.path))fail('duplicate eligible asset');seen.add(a.path);const source=await checked(baseline.dir,a.path),st=await fs.lstat(source),data=await read(source,4194304);if(st.mode&0o111||hash(data)!==a.sha256)fail('eligible asset mismatch');new TextDecoder('utf-8',{fatal:true}).decode(data);const target=path.join(dir,'profiles/baseline',a.path);try{const current=await read(target);if(!current.equals(data))fail('eligible asset conflict');}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')await write(target,data);else throw e;}}
@@ -64,7 +81,8 @@ async function verifyDeployedReadback(dir:string,c:Obj,paths:DeploymentPaths,evi
  const map=await deployedWorkMap(dir,c);
  const run=await verifyRun(dir,c,await protectedRead(path.join(dir,'run.json')));
  const optimizer={path:paths.entry,sha256:hash(await protectedRead(paths.entry)),...protocol};
- if(!same(run.optimizer,optimizer))fail('retained optimizer identity mismatch');
+ const pairedVersion=c.base.package_version==='0.2.1'?'0.1.1':'0.1.2';
+ if(optimizer.version!==pairedVersion||!same(run.optimizer,optimizer))fail('retained optimizer identity mismatch');
  const authority=await protectedRead(path.join(dir,'receipts/authority.json'));
  if(hash(authority)!==run.authority_sha256)fail('captured authority changed');
  const approval=deployedAuthority(authority,c,dir,Date.parse(run.started_at));
@@ -178,12 +196,13 @@ export async function inspectCapturedCampaign(input:string,baseBin:string,deps:D
  if(await fs.realpath(baseBin)!==captured.c.base.cli_path)fail('base CLI mismatch');
  return inspectionResult(captured.c.campaign_id,null,null,true);
 }
-export async function loadCampaign(input:string,baseBin:string,deps:Dependencies,deadline?:number,beforeBase?:(dir:string,c:Obj)=>Promise<true|void>):Promise<Loaded>{
+export async function loadCampaign(input:string,baseBin:string,deps:Dependencies,deadline?:number,beforeBase?:(dir:string,c:Obj)=>Promise<true|void>,effectful=false):Promise<Loaded>{
  const captured=await capturedCampaign(input);
+ if(effectful)requireEffectfulCampaign(captured.c,deps.scope,captured.dir===deps.codemodeDeployment?.campaign);
  const protectedCodemode=await beforeBase?.(captured.dir,captured.c);
- return loadCapturedCampaign(captured,baseBin,deps,deadline,protectedCodemode);
+ return loadCapturedCampaign(captured,baseBin,deps,deadline,protectedCodemode,effectful);
 }
-async function loadCapturedCampaign({dir,c}:Captured,baseBin:string,deps:Dependencies,deadline?:number,protectedCodemode?:true|void):Promise<Loaded>{deadline=deadline??deps.now()+effectiveBudget(c);await verifyBase(c.base);if(await fs.realpath(baseBin)!==c.base.cli_path)fail('base CLI mismatch');const {baseline,proposer}=await campaignProfiles(c,dir,deps,deadline);const expected=workMap(c,baseline.profile,proposer?.profile??null),map=await json(path.join(dir,'work-map.json'));if(!same(map,expected))fail('captured work map changed');await taskInput(c,dir);if(c.validation_exclusions)excluded(baseline.profile,baseline.assets,c.validation_exclusions);if(c.library&&(await tree(resolveRef(dir,c.library.path),16*67108864)).digest!==c.library.digest)fail('captured library changed');return {dir,c,digest:hash(canonical(c)),map,baseline,proposer,...(protectedCodemode?{protectedCodemode}:{})};}
+async function loadCapturedCampaign({dir,c}:Captured,baseBin:string,deps:Dependencies,deadline?:number,protectedCodemode?:true|void,effectful=false):Promise<Loaded>{deadline=deadline??deps.now()+effectiveBudget(c);await verifyBase(c.base,effectful);if(await fs.realpath(baseBin)!==c.base.cli_path)fail('base CLI mismatch');const {baseline,proposer}=await campaignProfiles(c,dir,deps,deadline);const expected=workMap(c,baseline.profile,proposer?.profile??null),map=await json(path.join(dir,'work-map.json'));if(!same(map,expected))fail('captured work map changed');await taskInput(c,dir);if(c.validation_exclusions)excluded(baseline.profile,baseline.assets,c.validation_exclusions);if(c.library&&(await tree(resolveRef(dir,c.library.path),16*67108864)).digest!==c.library.digest)fail('captured library changed');return {dir,c,digest:hash(canonical(c)),map,baseline,proposer,...(protectedCodemode?{protectedCodemode}:{})};}
 export function proposal(v:unknown,loaded:Loaded,kind:string,parents:string[]):Obj {const p=exact(v,['schema','campaign_id','kind','baseline_digest','parent_candidates','instruction_text','tools','assets','rationale']);schema(p,'millforge-optimization-proposal/v1');if(p.campaign_id!==loaded.c.campaign_id||p.kind!==kind||p.baseline_digest!==loaded.baseline.digest||!same(p.parent_candidates,parents))fail('proposal identity mismatch');text(p.instruction_text,65536);text(p.rationale,8192);const tools=list(p.tools,7);if(codemode(loaded.c)&&!tools.length)fail('Codemode requires at least one native tool');let at=0;for(const tool of tools){const index=loaded.baseline.profile.tools.indexOf(tool,at);if(index<0||!loaded.c.allowed_tools.includes(tool))fail('tool subset/order mismatch');at=index+1;}const selected=new Set<string>();for(const a of list(p.assets,128)){exact(a,['path','kind','text']);relative(a.path);text(a.text,4194304);if(selected.has(a.path)||!loaded.c.assets.some((allowed:Obj)=>allowed.path===a.path&&allowed.kind===a.kind))fail('asset not eligible');selected.add(a.path);}const old=loaded.baseline.profile;if(!loaded.c.mutable_fields.includes('/instructions')&&p.instruction_text!==old.instructions||!loaded.c.mutable_fields.includes('/tools')&&!same(tools,old.tools))fail('protected field changed');return p;}
 /** Apply precisely the proposal mutation policy to an already materialized/reuse subject. */
 export function validateSubject(loaded:Loaded,subject:{profile:Obj;assets:Map<string,Buffer>}):void{
@@ -227,7 +246,12 @@ export async function materialize(loaded:Loaded,value:unknown,output:string,deps
  validateSubject(loaded,result);
  return result;
 }
-export async function candidateCommand(loaded:Loaded,file:string,output:string,deps:Dependencies):Promise<Obj>{const p=await json(file);let parents:string[]=[];if(p.kind==='composed'){for(const k of ['general','domain']){const v=await profile(loaded.c.base,path.join(loaded.dir,'candidates',k),deps,deps.now()+effectiveBudget(loaded.c),roleTarget(loaded.c,false).profile_schema);validateSubject(loaded,v);parents.push(v.digest);}}const result=await materialize(loaded,p,output,deps,deps.now()+effectiveBudget(loaded.c),p.kind,parents);return {profile_digest:result.digest,path:result.dir};}
+export async function candidateCommand(loaded:Loaded,file:string,output:string,deps:Dependencies):Promise<Obj>{
+ if(loaded.dir===deps.codemodeDeployment?.campaign)fail('protected Codemode admits only baseline validation and readback');
+ requireEffectfulCampaign(loaded.c,deps.scope);
+ await verifyBase(loaded.c.base,true);
+ const p=await json(file);let parents:string[]=[];if(p.kind==='composed'){for(const k of ['general','domain']){const v=await profile(loaded.c.base,path.join(loaded.dir,'candidates',k),deps,deps.now()+effectiveBudget(loaded.c),roleTarget(loaded.c,false).profile_schema);validateSubject(loaded,v);parents.push(v.digest);}}const result=await materialize(loaded,p,output,deps,deps.now()+effectiveBudget(loaded.c),p.kind,parents);return {profile_digest:result.digest,path:result.dir};
+}
 export async function inspectCampaign(loaded:Loaded):Promise<Obj>{let inventory:Obj|null=null;try{inventory=await json(path.join(loaded.dir,'dispatch-inventory.json'));}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}if(inventory){exact(inventory,['schema','campaign_id','campaign_digest','admitted_work_ids','claim_digests','terminal_status']);schema(inventory,'millforge-optimization-dispatch-inventory/v1');if(inventory.campaign_digest!==loaded.digest||!same(inventory.admitted_work_ids,loaded.map.slots.map((s:Obj)=>s.work_id)))fail('inventory identity');for(const [work,digest]of Object.entries(inventory.claim_digests)){if(!loaded.map.slots.some((s:Obj)=>s.work_id===work)||hash(await read(path.join(loaded.dir,'claims',work+'.json')))!==digest)fail('inventory claim mismatch');}const claims=await fs.readdir(path.join(loaded.dir,'claims')).catch(e=>{if(e.code==='ENOENT')return [];throw e;});if(!same(claims.sort(),Object.keys(inventory.claim_digests).map(k=>k+'.json').sort()))fail('inventory missing claim');}const run=await fs.stat(path.join(loaded.dir,'run.json')).then(()=>true).catch(e=>{if(e.code==='ENOENT')return false;throw e;});let report:Obj|null=null;
  try{report=await json(path.join(loaded.dir,'report.json'));if(report.schema!=='millforge-optimization-report/v1'||report.campaign_digest!==loaded.digest)fail('report identity mismatch');}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
  if(report){const bytes=await read(path.join(loaded.dir,'receipts/qualification.json'));if(hash(bytes)!==loaded.c.execution?.qualification.sha256)fail('qualification changed');const scope=member(parse(bytes).scope,['test','deployed']);requireOptimizerScope(loaded.c,scope,loaded.protectedCodemode);if(report.protection_scope!==scope)fail('report protection scope mismatch');}

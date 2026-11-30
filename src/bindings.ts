@@ -1,7 +1,9 @@
 /** Selected public Pi AI bindings. No provider discovery, private resolver or persisted raw payload. */
 import type {Api,AssistantMessage,AssistantMessageEventStream,Context,Model,Provider,SimpleStreamOptions,StreamFunction,TranscriptContext} from '@earendil-works/pi-ai';
-import {type Capture,type Json,type Limits,type Obj,type Profile,type ProfileV1,type ProfileV2,type ProfileV3,type ProfileV4,type ThinkingLevel,type Usage,type UsageV3,currentRuntimeGuards,MillforgeError,bytes,canonical,exact,integer,limitKeys,object,parseJson,refuse,sourcePin,validateLimits,validateProfile} from './contracts.js';
+import {type Capture,type Json,type Limits,type Obj,type Profile,type ProfileV1,type ProfileV2,type ProfileV3,type ProfileV4,type ProfileV5,type ThinkingLevel,type Usage,type UsageV3,currentRuntimeGuards,MillforgeError,bytes,canonical,exact,integer,limitKeys,object,parseJson,refuse,sourcePin,validateLimits,validateProfile} from './contracts.js';
 import type {PythonActionObserver} from './python-r1-host.js';
+import {requestQuery,type ProfileV6} from './contracts-v7.js';
+import {QueryLedger,digest,joinAttempt,type QueryAttempt,type QueryReservation,type ChildObservation,type ChildProblem,type QueryStop} from './python-query-runtime.js';
 import {type OAuthLease,oauthBase,oauthOnly,resolveOAuthLease} from './auth.js';
 import {createHash} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
@@ -12,14 +14,29 @@ export interface BindingOptions {
   profile:Profile;limits:Limits;signal:AbortSignal;deadline:number;
   onTrace:(kind:string,payload:Obj)=>void;onPartial?:(text:string)=>void;
   credential?:string;fetch?:typeof globalThis.fetch;authHome?:string;profileDigest?:string;getCredential?:()=>Promise<string|undefined>;
+  queryRootAllowed?:()=>boolean;
   pythonObserver?:Pick<PythonActionObserver,'begin'|'observe'|'complete'>;
 }
 export interface BindingCompletion {message:AssistantMessage;text:string;usage:Usage|null}
+interface ChildDispatch {
+  prompt:string;
+  reserved:Extract<QueryReservation,{problem:null}>;
+  timeout:number;
+  signal:AbortSignal;
+  checkStop:()=>QueryStop|undefined;
+  onFailure:(problem:ChildProblem)=>void;
+  replyFits:(text:string)=>boolean;
+}
+export interface QueryBinding {
+  ledger:QueryLedger;
+  failure:()=>MillforgeError|undefined;
+  executeChild:(input:ChildDispatch)=>Promise<ChildObservation>;
+}
 export interface Binding {
   model:Model<Api>;provider:Provider;binding:Capture['binding'];
   generate:(context:Context)=>Promise<BindingCompletion>;assertNormal:(message:AssistantMessage)=>void;
   usage:()=>Usage|UsageV3|null;httpAttempts:()=>number;inferenceReturned:()=>boolean;
-  thinkingLevel?:ThinkingLevel;oauthLease?:OAuthLease;finalText?:(message:AssistantMessage)=>string;
+  query?:QueryBinding;thinkingLevel?:ThinkingLevel;oauthLease?:OAuthLease;finalText?:(message:AssistantMessage)=>string;
 }
 const MAX_WIRE_BYTES=32*1024*1024;
 const emptyUsage=():Usage=>({input_tokens:null,output_tokens:null,cache_read_tokens:null,cache_write_tokens:null});
@@ -182,10 +199,12 @@ async function createLegacyBinding(options:BindingOptions&{profile:ProfileV1}):P
 }
 
 /** The successor keeps native models/continuations intact and projects only public request facts. */
-async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|ProfileV3|ProfileV4}):Promise<Binding>{
+async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|ProfileV3|ProfileV4|ProfileV5|ProfileV6}):Promise<Binding>{
   const profile=options.profile,limits=validateLimits({...options.limits},profile.mode,profile.schema);
-  const pythonObserver=profile.schema==='millforge-profile/v4'?options.pythonObserver:undefined;
-  if(profile.schema==='millforge-profile/v4'&&!pythonObserver)refuse('Python action observer is required','UNSUPPORTED_CAPABILITY');
+  const query=profile.schema==='millforge-profile/v6'?new QueryLedger(limits):undefined;
+  const python=profile.schema==='millforge-profile/v4'||profile.schema==='millforge-profile/v5'||query!==undefined;
+  const pythonObserver=python?options.pythonObserver:undefined;
+  if(python&&!pythonObserver)refuse('Python action observer is required','UNSUPPORTED_CAPABILITY');
   for(const key of limitKeys)if(limits[key]>profile.limits[key])refuse('binding limits widen profile');
   const api=await import('@earendil-works/pi-ai'),pi=await import('@earendil-works/pi-coding-agent');
   const empty=new api.InMemoryCredentialStore();
@@ -250,6 +269,147 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
     if(cache==='none'&&(object(c.cache).prompt_cache_key_present||object(c.cache).message_cache_control_present||object(c.cache).tool_cache_control_present))fail('INCOMPATIBLE_ROUTE','cache none changed');
     return c;
   }
+  async function executeChild(input:ChildDispatch):Promise<ChildObservation>{
+    const {prompt,reserved}=input;
+    const ledger=query!;
+    const attempt=ledger.start('child',reserved.encoded,reserved.visible);
+    const local=new AbortController(),signal=AbortSignal.any([local.signal,input.signal,options.signal]);
+    let projection:Obj|undefined,observed:UsageV3|null=null,text:string|null=null,reason:ChildProblem|null=null;
+    let finishCount=0,firstFinish:'stop'|'other'|null=null,rawTool=false,rawValid=true,joined=false;
+    let terminal:Extract<Parameters<AssistantMessageEventStream['push']>[0],{type:'done'|'error'}>|undefined;
+    let stop:QueryStop|undefined;
+    const reject=(code:ChildProblem):never=>{
+      stop??=input.checkStop();
+      if(!reason){
+        reason=stop?.problem??code;
+        input.onFailure(reason);
+      }
+      local.abort();
+      throw new Error(reason);
+    };
+    const gate=():void=>{
+      stop??=input.checkStop();
+      if(stop)reject(stop.problem);
+      if(signal.aborted)reject('NATIVE_INCOMPLETE');
+    };
+    const uint=(value:unknown):number|null=>{
+      if(value===null||value===undefined)return null;
+      if(typeof value!=='number'||!Number.isSafeInteger(value)||value<0)return reject('INVALID_CHILD_TERMINAL');
+      return value;
+    };
+    const overLimit=():never=>reject('ENCODED_LIMIT');
+    const assertChildPayload=(value:unknown):Obj=>{
+      const p=record(value);
+      if(!p||p.model!==model.id||p.stream!==true||
+        ['tools','tool_choice','tool_calls','tool_call_id','functions','function_call','system','systemPrompt']
+          .some(key=>Object.hasOwn(p,key)))return reject('CHILD_PAYLOAD');
+      const messages=p.messages as unknown;
+      const user=Array.isArray(messages)&&messages.length===1?record(messages[0]):undefined;
+      if(!user||Object.keys(user).length!==2||user.role!=='user'||user.content!==prompt)return reject('CHILD_PAYLOAD');
+      return p as Obj;
+    };
+    const countedFetch:typeof fetch=async(resource,init)=>{
+      gate();
+      const url=typeof resource==='string'?resource:resource instanceof URL?resource.href:resource.url;
+      if(url!==requestUrl||init?.method?.toUpperCase()!=='POST'||attempt.http||!projection)return reject('CHILD_PAYLOAD');
+      const headers=new Headers(init.headers);
+      if(headers.has('authorization')||headers.has('x-api-key'))return reject('CHILD_PAYLOAD');
+      const body=init.body;
+      if(typeof body!=='string')return reject('CHILD_PAYLOAD');
+      if(bytes(body)>requestQuery.child_request_max_bytes)return reject('CHILD_REQUEST_BOUNDS');
+      let outgoing:unknown;
+      try{outgoing=parseJson(body);}catch{return reject('CHILD_PAYLOAD');}
+      if(canonical(assertChildPayload(outgoing))!==canonical(projection))return reject('CHILD_PAYLOAD');
+      gate();
+      return attempt.fetch(options.fetch??globalThis.fetch,resource,{...init,signal},body,overLimit);
+    };
+    const childOptions:SimpleStreamOptions={
+      // Admission floors the remaining time. This fallback cannot expire before the host's absolute cutoff.
+      signal,timeoutMs:input.timeout+1,apiKey:'millforge-no-auth',headers:{authorization:null,'x-api-key':null},
+      env:{},fetch:countedFetch,maxRetries:0,maxRetryDelayMs:1,cacheRetention:'none',
+      ...(profile.model.max_output_tokens===null?{}:{maxTokens:profile.model.max_output_tokens}),
+      onPayload(value,actual){
+        gate();
+        if(actual!==model||projection)return reject('CHILD_PAYLOAD');
+        const checked=assertChildPayload(value);
+        // Compare the JSON projection: Pi may own optional keys whose values are undefined.
+        try{projection=object(parseJson(JSON.stringify(checked)));}
+        catch{return reject('CHILD_PAYLOAD');}
+        return undefined;
+      },
+      onProviderStreamEvent(value,actual){
+        const chunk=record(value);
+        if(actual!==model||chunk?.model!==model.id||!Array.isArray(chunk.choices)){
+          rawValid=false;return reject('INVALID_CHILD_TERMINAL');
+        }
+        const usage=record(chunk.usage);
+        if(chunk.choices.length>1||chunk.choices.length===0&&!usage){
+          rawValid=false;return reject('INVALID_CHILD_TERMINAL');
+        }
+        for(const value of chunk.choices){
+          const choice=record(value),delta=record(choice?.delta);
+          if(choice&&['tool_calls','function_call'].some(key=>Object.hasOwn(choice,key)||delta&&Object.hasOwn(delta,key)))rawTool=true;
+          if(!choice||choice.index!==0||!delta){
+            rawValid=false;return reject('INVALID_CHILD_TERMINAL');
+          }
+          if(choice.finish_reason!==null&&choice.finish_reason!==undefined){
+            finishCount++;
+            firstFinish??=choice.finish_reason==='stop'?'stop':'other';
+            if(typeof choice.finish_reason!=='string'){
+              rawValid=false;return reject('INVALID_CHILD_TERMINAL');
+            }
+          }
+        }
+        if(usage){
+          const next={input_tokens:uint(usage.prompt_tokens),output_tokens:uint(usage.completion_tokens),
+            cache_read_tokens:uint(record(usage.prompt_tokens_details)?.cached_tokens),cache_write_tokens:null,
+            reasoning_tokens:uint(record(usage.completion_tokens_details)?.reasoning_tokens)};
+          observed=Object.values(next).every(value=>value===null)?null:next;
+        }
+      },
+    };
+    const work=(async()=>{
+      try{
+        gate();
+        // The pinned Completions adapter preserves the raw user string. Pi normalization turns it into text blocks.
+        const context:Context={messages:[{role:'user',content:prompt,timestamp:0}]};
+        for await(const event of nativeStream(model,context as unknown as TranscriptContext,childOptions)){
+          if(event.type==='text_delta'&&!attempt.observeVisible(event.delta)){
+            try{reject('VISIBLE_LIMIT');}catch{/* Drain the resulting SDK terminal and join. */}
+          }
+          if(event.type==='done'||event.type==='error'){
+            terminal=event;attempt.sdkTerminal=event.type;
+          }
+        }
+      }catch{
+        if(!reason)try{reject('NATIVE_INCOMPLETE');}catch{/* Recorded above. */}
+      }
+      try{await attempt.joinReader(!signal.aborted&&terminal?.type==='done',signal,overLimit);}
+      catch{if(!reason)try{reject('NATIVE_INCOMPLETE');}catch{/* Recorded above. */}}
+    })();
+    joined=await joinAttempt(work,signal);
+    try{
+      if(reason)throw new Error(reason);
+      gate();
+      if(rawTool)reject('CHILD_TOOL_REPLY');
+      if(!rawValid||finishCount>1||firstFinish==='other')reject('INVALID_CHILD_TERMINAL');
+      if(terminal?.type!=='done'||!joined||attempt.readerState!=='joined')reject('NATIVE_INCOMPLETE');
+      const message=terminal!.type==='done'?terminal!.message:undefined;
+      if(!message||message.model!==model.id||message.provider!==model.provider||message.api!==model.api||
+        finishCount!==1||firstFinish!=='stop'||message.stopReason!=='stop'||message.rawStopReason!=='stop'||
+        message.content.some(part=>part.type!=='text'))reject('INVALID_CHILD_TERMINAL');
+      const candidate=message!.content.map(part=>part.type==='text'?part.text:'').join('');
+      if(/[\uD800-\uDFFF]/u.test(candidate)||!candidate.trim()||bytes(candidate)!==attempt.visibleBytes||
+        bytes(candidate)>requestQuery.reply_max_bytes||!input.replyFits(candidate))reject('REPLY_BOUNDS');
+      gate();
+      text=candidate;
+    }catch{
+      if(!reason)try{reject('NATIVE_INCOMPLETE');}catch{/* The attempt owns the recorded failure. */}
+    }
+    ledger.finish(attempt,rawValid&&finishCount===1,observed,joined);
+    return {observations:attempt.observations(),usage:observed,raw_finish_count:finishCount,
+      raw_finish_first:firstFinish,raw_tool_delta:rawTool,problem:reason,stop_origin:stop?.stop_origin??null,text};
+  }
   const totalUsage=():UsageV3|null=>{if(!usages.length)return null;const out:UsageV3={input_tokens:null,output_tokens:null,cache_read_tokens:null,cache_write_tokens:null,reasoning_tokens:null};for(const k of Object.keys(out) as (keyof UsageV3)[]){let sum=0;out[k]=0;for(const u of usages){if(u[k]===null){out[k]=null;break;}sum+=u[k]!;if(!Number.isSafeInteger(sum))fail('PROVIDER_ERROR','unsafe aggregate token count');out[k]=sum;}}return Object.values(out).every(x=>x===null)?null:out;};
   const isNormal=(m:AssistantMessage):boolean=>m.stopReason==='stop'&&(profile.model.api==='openai-responses'?m.rawStopReason==='completed':(profile.model.api==='openai-completions'?['stop','end']:['end_turn']).includes(m.rawStopReason??''));
   const assertNormal=(m:AssistantMessage):void=>{check();if(!isNormal(m)||m.content.some(x=>x.type==='toolCall'))fail('INVALID_FINISH','native final completion required');if(!lastFinal.trim())fail('INVALID_FINISH',profile.model.api==='openai-responses'?'native completed response has no finalized authoritative text':'native final completion required');if(bytes(lastFinal)>limits.output_bytes)fail('OUTPUT_LIMIT','final output exceeds ceiling');};
@@ -257,6 +417,8 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
     const output=api.createAssistantMessageEventStream();
     void(async()=>{
       let attempt=0,emitted=false,ended=false,payload:Obj|undefined,declaration:Obj|undefined,attemptHttp=0,responseBytes=0,text='',terminal:Parameters<typeof output.push>[0]|undefined;
+      let r2Attempt:QueryAttempt|undefined,r2Joined=true,r2FinalTool=false,r2RawTool=false,r2RawValid=true,nativeFinishes=0,r2Stop='error';
+      let finalToolFault:MillforgeError|undefined;
       const observed:UsageV3={input_tokens:null,output_tokens:null,cache_read_tokens:null,cache_write_tokens:null,reasoning_tokens:null};
       let nativeStatus:string|null=null,nativeTerminal:string|null=null,responseModel:string|null=null;
       const anthropic:{input:number|null;read:number|null;write:number|null}={input:null,read:null,write:null};
@@ -277,14 +439,31 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
         if(source==='terminal'&&prior&&size===0){prior.phase=phase;return;}
         const total=messageBytes-(prior?.size??0)+size;if(total>limits.output_bytes)return fail('OUTPUT_LIMIT','native message text exceeds byte ceiling');messageBytes=total;messageItems.set(index,{phase,text,size,done:true});
       };
+      // v7 replays the same authoritative terminal decision from its existing provenance field.
+      const rootNativeTerminal=():string|null=>r2Attempt&&(!r2RawValid||nativeFinishes!==1)?null:nativeTerminal;
+      const emitRootEnd=():void=>{
+        const usage=Object.values(observed).every(v=>v===null)?null:observed;
+        const finalTool=finalToolFault!==undefined&&fault===finalToolFault;
+        options.onTrace('model_end',{attempt,stop:r2Attempt&&fault&&!finalTool?'error':r2Stop,usage:usage as unknown as Obj|null,
+          response_model:responseModel,native_status:nativeStatus,native_terminal:rootNativeTerminal(),
+          ...(r2Attempt?{...r2Attempt.observations(),problem:finalTool?'FINAL_ROOT_TOOL':null}:{})});
+      };
       try{
         check();identity(m);
         // Measure the whole native representation privately; never trim opaque continuation to fit.
         if(bytes(JSON.stringify(context))>limits.context_bytes)fail('CONTEXT_LIMIT','native context representation exceeds byte ceiling');
-        if(active||attempts>=limits.model_requests)fail('LIMIT_EXHAUSTED','model request admission refused');active=true;attempt=++attempts;returned=false;usages.push(observed);options.onTrace('model_start',{attempt});
+        if(active||(query?query.active||query.rootBlocked||options.queryRootAllowed?.()===false||query.ordinal>limits.model_requests:attempts>=limits.model_requests))fail('LIMIT_EXHAUSTED','model request admission refused');
+        active=true;returned=false;
+        if(query){
+          // Trace admission precedes the new attempt. A refused trace write admits no request.
+          options.onTrace('model_start',{attempt:query.ordinal});
+          r2Attempt=query.start('root');attempt=r2Attempt.ordinal;
+        }else{attempt=++attempts;usages.push(observed);options.onTrace('model_start',{attempt});}
         pythonObserver?.begin();
         const remaining=Math.min(limits.model_timeout_seconds*1000,options.deadline-performance.now());
-        const signal=AbortSignal.any([abort.signal,options.signal,AbortSignal.timeout(Math.max(1,Math.floor(remaining))),...(caller?.signal?[caller.signal]:[])]);
+        const timerSignal=AbortSignal.timeout(Math.max(1,Math.floor(remaining)));
+        const signal=AbortSignal.any([abort.signal,options.signal,timerSignal,...(caller?.signal?[caller.signal]:[])]);
+        const rootOverLimit=():never=>fail('OUTPUT_LIMIT','encoded response ceiling exceeded');
         const countedFetch:typeof fetch=async(input,init)=>{
           check();const url=typeof input==='string'?input:input instanceof URL?input.href:input.url;
           if(url!==requestUrl||init?.method?.toUpperCase()!=='POST')fail('INCOMPATIBLE_ROUTE','unselected HTTP route');
@@ -295,20 +474,38 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
           const headers=new Headers(init?.headers);
           if(lease){if(headers.get('authorization')!=='Bearer '+lease.credential.access||lease.credential.access.startsWith('sk-')||headers.has('x-api-key'))fail('AUTH_UNAVAILABLE','OAuth lease/class changed');}
           else if(profile.model.auth.kind==='none'&&(headers.has('authorization')||headers.has('x-api-key')))fail('AUTH_UNAVAILABLE','keyless request gained credentials');
+          if(r2Attempt){
+            signal.throwIfAborted();
+            options.onTrace('http_attempt',{attempt,source:'counted_fetch',method:'POST',url:requestUrl});
+            attemptHttp++;
+            return r2Attempt.fetch(options.fetch??globalThis.fetch,input,{...init,signal},body,rootOverLimit);
+          }
           attemptHttp++;httpCount++;options.onTrace('http_attempt',{attempt,source:'counted_fetch',method:'POST',url:requestUrl});
           const response=await(options.fetch??globalThis.fetch)(input,{...init,redirect:'error'});if(!response.body)return response;
           const reader=response.body.getReader();return new Response(new ReadableStream<Uint8Array>({async pull(controller){try{const next=await reader.read();if(next.done){controller.close();return;}responseBytes+=next.value.byteLength;if(responseBytes>currentRuntimeGuards.encoded_response_bytes){await reader.cancel();fail('OUTPUT_LIMIT','encoded response ceiling exceeded');}controller.enqueue(next.value);}catch(error){controller.error(error);}},async cancel(){await reader.cancel();}}),{status:response.status,statusText:response.statusText,headers:response.headers});
         };
         const nativeOptions:SimpleStreamOptions={signal,timeoutMs:Math.max(1,Math.floor(remaining)),apiKey:credential??'millforge-no-auth',...(profile.model.auth.kind==='none'?{headers:{authorization:null,'x-api-key':null}}:lease?.auth.auth.headers?{headers:lease.auth.auth.headers}:{}),env:{},fetch:countedFetch,maxRetries:0,maxRetryDelayMs:1,...(profile.sampling.temperature===null?{}:{temperature:profile.sampling.temperature}),...(profile.sampling.top_p===null?{}:{samplingParams:{top_p:profile.sampling.top_p}}),...(profile.model.max_output_tokens===null?{}:{maxTokens:profile.model.max_output_tokens}),...(thinking==='off'?{}:{reasoning:thinking}),...(profile.cache?{cacheRetention:cache}:{}),...(caller?.sessionId?{sessionId:caller.sessionId}:{}),
           onPayload(value,actual){check();identity(actual);if(payload)fail('LIMIT_EXHAUSTED','duplicate payload refused');payload=controls(value);if(profile.schema==='millforge-profile/v3'){try{declaration=codemodeDeclaration(value,profile.model.api);}catch{fail('INCOMPATIBLE_ROUTE','unsupported or missing codemode declaration');}}options.onTrace('provider_payload',{attempt,source:'pi_onPayload',api:model.api,provider_id:model.provider,model_id:model.id,base_url:model.baseUrl,controls:payload,...(declaration?{codemode_declaration:declaration}:{})});return undefined;},
-          onProviderStreamEvent(value,actual){identity(actual);pythonObserver?.observe(value);const raw=record(value);if(!raw)return;
+          onProviderStreamEvent(value,actual){identity(actual);if(!query?.isFinalRoot)pythonObserver?.observe(value);const raw=record(value);
+            if(!raw){if(r2Attempt)r2RawValid=false;return;}
             if(profile.model.api==='openai-responses'){
               if(raw.type==='response.output_item.added'||raw.type==='response.output_item.done'){const item=record(raw.item);if(item)observeMessage(raw.output_index,item,raw.type==='response.output_item.added'?'added':'done');}
               if(raw.type==='response.output_text.delta'||raw.type==='response.refusal.delta'){const index=raw.output_index,slot=typeof index==='number'?messageItems.get(index):undefined;if(slot&&!slot.done){if(typeof raw.delta!=='string')return fail('INVALID_FINISH','malformed native text delta');const size=bytes(raw.delta);if(messageBytes+size>limits.output_bytes)return fail('OUTPUT_LIMIT','native message text exceeds byte ceiling');slot.text+=raw.delta;slot.size+=size;messageBytes+=size;}}
               if(typeof raw.type==='string'&&['response.completed','response.incomplete','response.failed'].includes(raw.type)){nativeTerminal=raw.type;const response=record(raw.response);nativeStatus=typeof response?.status==='string'?response.status:null;responseModel=typeof response?.model==='string'?response.model:null;const u=record(response?.usage);if(u){observed.input_tokens=count(u.input_tokens);observed.output_tokens=count(u.output_tokens);observed.cache_read_tokens=count(record(u.input_tokens_details)?.cached_tokens);observed.reasoning_tokens=count(record(u.output_tokens_details)?.reasoning_tokens);}if(raw.type==='response.completed'&&nativeStatus==='completed'&&Array.isArray(response?.output))response.output.forEach((value,index)=>{const item=record(value);if(item)observeMessage(index,item,'terminal');});}
             }else if(profile.model.api==='openai-completions'){
-              if(typeof raw.model==='string')responseModel=raw.model;const choices=raw.choices;if(Array.isArray(choices))for(const v of choices){const c=record(v);if(typeof c?.finish_reason==='string'){nativeTerminal='chat.finish_reason';nativeStatus=c.finish_reason;}}
-              const u=record(raw.usage);if(u){observed.input_tokens=count(u.prompt_tokens);observed.output_tokens=count(u.completion_tokens);observed.cache_read_tokens=count(record(u.prompt_tokens_details)?.cached_tokens);observed.reasoning_tokens=count(record(u.completion_tokens_details)?.reasoning_tokens);}
+              if(typeof raw.model==='string'&&(!r2Attempt||raw.model.trim()&&bytes(raw.model)<=256))responseModel=raw.model;
+              const choices=raw.choices,u=record(raw.usage);
+              if(r2Attempt&&(raw.model!==model.id||!Array.isArray(choices)||choices.length>1||choices.length===0&&!u))r2RawValid=false;
+              if(Array.isArray(choices))for(const v of choices){
+                const c=record(v),delta=record(c?.delta),finish=c?.finish_reason;
+                if(r2Attempt&&(!c||c.index!==0||!delta||
+                  finish!==null&&finish!==undefined&&(typeof finish!=='string'||!finish.trim()||bytes(finish)>256)))r2RawValid=false;
+                if(query?.isFinalRoot&&c&&['tool_calls','function_call'].some(key=>Object.hasOwn(c,key)||delta&&Object.hasOwn(delta,key)))r2RawTool=true;
+                if(typeof finish==='string'&&(!r2Attempt||finish.trim()&&bytes(finish)<=256)){
+                  nativeTerminal='chat.finish_reason';nativeStatus=finish;nativeFinishes++;
+                }
+              }
+              if(u){observed.input_tokens=count(u.prompt_tokens);observed.output_tokens=count(u.completion_tokens);observed.cache_read_tokens=count(record(u.prompt_tokens_details)?.cached_tokens);observed.reasoning_tokens=count(record(u.completion_tokens_details)?.reasoning_tokens);}
             }else{
               const message=record(raw.message);if(typeof message?.model==='string')responseModel=message.model;
               const delta=record(raw.delta);if(typeof delta?.stop_reason==='string'){nativeTerminal='anthropic.message_delta';nativeStatus=delta.stop_reason;}
@@ -317,33 +514,78 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
               if(Object.values(anthropic).every(x=>x!==null)){const total=anthropic.input!+anthropic.read!+anthropic.write!;observed.input_tokens=count(total);}
             }
           }};
+        const iterate=async():Promise<void>=>{
         for await(const event of nativeStream(m,context,nativeOptions)){
-          if(event.type==='text_delta'){check();partialBytes+=bytes(event.delta);if(partialBytes>limits.output_bytes)fail('OUTPUT_LIMIT','visible model text exceeds ceiling');text+=event.delta;}
+          if(event.type==='text_delta'){
+            if(r2Attempt){
+              if(!r2Attempt.observeVisible(event.delta)){
+                try{fail('OUTPUT_LIMIT','visible model text exceeds ceiling');}catch{/* Drain SDK terminal before the join. */}
+              }
+            }else{check();partialBytes+=bytes(event.delta);if(partialBytes>limits.output_bytes)fail('OUTPUT_LIMIT','visible model text exceeds ceiling');}
+            if(!fault)text+=event.delta;
+          }
           if(event.type==='done'||event.type==='error'){
             const message=event.type==='done'?event.message:event.error;ended=true;
-            const terminalOkay=profile.model.api!=='openai-responses'||nativeTerminal==='response.completed'&&nativeStatus==='completed'&&message.rawStopReason==='completed';
+            if(r2Attempt)r2Attempt.sdkTerminal=event.type;
+            const terminalOkay=r2Attempt ? rootNativeTerminal()!==null&&responseModel===model.id&&nativeStatus===message.rawStopReason :
+              profile.model.api!=='openai-responses'||nativeTerminal==='response.completed'&&nativeStatus==='completed'&&message.rawStopReason==='completed';
             const tool=message.stopReason==='toolUse'&&terminalOkay&&(profile.model.api==='openai-responses'||(profile.model.api==='openai-completions'?['tool_calls','function_call']:['tool_use']).includes(message.rawStopReason??''));
             const normal=isNormal(message)&&terminalOkay;
             let stop=normal?'normal':tool?'tool':event.type==='error'?'error':message.stopReason==='length'?'length':message.stopReason==='aborted'?'aborted':'unknown';
+            if(query?.isFinalRoot&&terminalOkay&&event.type==='done'&&
+               (r2RawTool||tool||message.content.some(part=>part.type==='toolCall'))){
+              r2FinalTool=true;stop='tool';
+            }
             returned=event.type==='done'&&terminalOkay;
             if(observed.input_tokens!==null&&observed.input_tokens>profile.model.context_tokens)fail('CONTEXT_LIMIT','reported native input exceeds threshold');
-            if(!normal&&!tool){fault??=new MillforgeError('INVALID_FINISH','native terminal evidence is not normal');stop=event.type==='error'?'error':stop;}
+            if(!normal&&!tool&&!r2FinalTool){
+              if(!r2Attempt||!signal.aborted)fault??=new MillforgeError('INVALID_FINISH','native terminal evidence is not normal');
+              stop=event.type==='error'?'error':stop;
+            }
             if(profile.model.api==='openai-responses'){
               // Genuine completion seals text slots just as the native SDK does, even without item.done.
               const items=normal||tool?[...messageItems].sort(([a],[b])=>a-b).map(([,item])=>item):[],final=items.filter(item=>item.phase==='final_answer');
               lastFinal=scrub((final.length?final:items.filter(item=>item.phase===null)).map(item=>item.text).join(''));
             }else lastFinal=scrub(message.content.filter(c=>c.type==='text').map(c=>c.text).join(''));
-            if(text){const partial=scrub(text);options.onTrace('output_partial',{text:partial});options.onPartial?.(partial);}
-            emitted=true;returned=event.type==='done'&&terminalOkay;options.onTrace('model_end',{attempt,stop,usage:Object.values(observed).every(v=>v===null)?null:observed as unknown as Obj,response_model:responseModel,native_status:nativeStatus,native_terminal:nativeTerminal});
+            if(!r2Attempt){
+              if(text){const partial=scrub(text);options.onTrace('output_partial',{text:partial});options.onPartial?.(partial);}
+              emitted=true;options.onTrace('model_end',{attempt,stop,usage:Object.values(observed).every(v=>v===null)?null:observed as unknown as Obj,response_model:responseModel,native_status:nativeStatus,native_terminal:nativeTerminal});
+            }else r2Stop=stop;
             terminal=fault?{type:'error',reason:'error',error:{...message,stopReason:'error',errorMessage:fault.message}}:event;
           }else output.push(event);
-        }
+        }};
+        if(r2Attempt){
+          const work=(async()=>{
+            try{await iterate();}
+            catch(error){fault??=error instanceof MillforgeError?error:new MillforgeError('PROVIDER_ERROR','native request failed');abort.abort();}
+            try{await r2Attempt!.joinReader(!signal.aborted&&r2Attempt!.sdkTerminal==='done',signal,rootOverLimit);}
+            catch(error){fault??=error instanceof MillforgeError?error:new MillforgeError('PROVIDER_ERROR','native response did not settle');}
+          })();
+          r2Joined=await joinAttempt(work,signal);
+          if(r2Attempt.readerState!=='joined'||r2Attempt.sdkTerminal!=='done'||rootNativeTerminal()===null){
+            r2Stop='error';
+            r2FinalTool=false;
+          }
+          if(!r2Joined)fail('CLOSURE_UNCERTAIN','native attempt did not join');
+          if(options.signal.aborted)fail(performance.now()>=options.deadline?'TIMEOUT':'CANCELLED','root attempt gate closed');
+          if(timerSignal.aborted)fail('TIMEOUT','root model deadline expired');
+          if(r2FinalTool&&!fault)finalToolFault=fault=new MillforgeError('INVALID_FINISH','terminal-only root returned a tool');
+          if(text&&!fault){const partial=scrub(text);options.onTrace('output_partial',{text:partial});options.onPartial?.(partial);}
+          emitted=true;emitRootEnd();
+        }else await iterate();
         if(!ended)fail('PROVIDER_ERROR','native stream ended without result');
-      }catch(error){const problem=error instanceof MillforgeError?error:new MillforgeError(options.signal.aborted?'CANCELLED':'PROVIDER_ERROR','native request failed');fault??=problem;abort.abort();if(attempt&&!emitted)try{options.onTrace('model_end',{attempt,stop:'error',usage:Object.values(observed).every(v=>v===null)?null:observed as unknown as Obj,response_model:responseModel,native_status:nativeStatus,native_terminal:nativeTerminal});}catch{/* Keep original failure. */}const message:AssistantMessage={role:'assistant',content:[],api:model.api,provider:model.provider,model:model.id,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:'error',errorMessage:problem.message,timestamp:Date.now()};terminal={type:'error',reason:'error',error:message};}
+        if(r2Attempt&&fault)throw fault;
+      }catch(error){const observed=error instanceof MillforgeError?error:new MillforgeError(options.signal.aborted?'CANCELLED':'PROVIDER_ERROR','native request failed');fault??=observed;const problem=r2Attempt?fault:observed;abort.abort();if(attempt&&!emitted)try{emitRootEnd();}catch{/* Keep original failure. */}const message:AssistantMessage={role:'assistant',content:[],api:model.api,provider:model.provider,model:model.id,usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:'error',errorMessage:problem.message,timestamp:Date.now()};terminal={type:'error',reason:'error',error:message};}
       // A terminal push resolves result(); publish only after native iteration has settled.
-      finally{active=false;if(terminal?.type==='done')pythonObserver?.complete(terminal.message);else pythonObserver?.begin();if(terminal)output.push(terminal);output.end();}
+      finally{
+        if(r2Attempt)query!.finish(r2Attempt,rootNativeTerminal()!==null&&responseModel===model.id,
+          Object.values(observed).every(v=>v===null)?null:observed,r2Joined);
+        if(attempt||!query)active=false;
+        if(terminal?.type==='done'&&!query?.isFinalRoot)pythonObserver?.complete(terminal.message);else pythonObserver?.begin();
+        if(terminal)output.push(terminal);output.end();
+      }
     })();return output;
   }
   const provider=api.createProvider({id:model.provider,name:catalogProvider?.name??model.provider,baseUrl:model.baseUrl,models:[model],auth:lease?oauthOnly(catalogProvider!).auth:{apiKey:{name:'Explicit launch auth',resolve:async()=>({auth:{apiKey:credential??'millforge-no-auth'},source:'explicit launch'})}},api:{stream:(m,c,o)=>start(m,c,o),streamSimple:start}});
-  return {model,provider,binding,thinkingLevel:thinking,...(lease?{oauthLease:lease}:{}),assertNormal,finalText:()=>lastFinal,usage:totalUsage,httpAttempts:()=>httpCount,inferenceReturned:()=>returned,generate:async context=>{const message=await start(model,api.normalizeContext(context)).result();assertNormal(message);return {message,text:lastFinal,usage:totalUsage()};}};
+  return {model,provider,binding,thinkingLevel:thinking,...(query?{query:{ledger:query,failure:()=>fault,executeChild}}:{}),...(lease?{oauthLease:lease}:{}),assertNormal,finalText:()=>lastFinal,usage:query?()=>query.usage():totalUsage,httpAttempts:()=>query?.counts().attempts.http.total??httpCount,inferenceReturned:()=>query?query.inferenceReturned():returned,generate:async context=>{const message=await start(model,api.normalizeContext(context)).result();assertNormal(message);return {message,text:lastFinal,usage:totalUsage()};}};
 }

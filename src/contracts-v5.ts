@@ -104,7 +104,9 @@ export function validateCaptureV5(value: unknown, profile: ProfileV4, request: R
   for (const key of pythonDigestFields) digest(python[key]);
   if (python.lock_sha256 !== pythonLockSha256) refuse('Python dependency lock mismatch');
   const versions = object(capture.versions);
-  if (versions.millforge !== millforgeVersion || versions.platform !== 'linux') refuse('unsupported Python capture version or platform', 'UNSUPPORTED_VERSION');
+  if ((versions.millforge !== '0.2.1' && versions.millforge !== millforgeVersion) || versions.platform !== 'linux') {
+    refuse('unsupported Python capture version or platform', 'UNSUPPORTED_VERSION');
+  }
   const candidate = capture as unknown as CaptureV5;
   validateCaptureV3(nativeCapture(candidate), nativeProfile(profile), request, profileDigest);
   return candidate;

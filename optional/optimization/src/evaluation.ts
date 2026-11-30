@@ -2,11 +2,11 @@
  import fs from 'node:fs/promises';
  import path from 'node:path';
  import {
-  type Obj,adverse,canonical,closed,codemode,codemodeTarget,copyTree,directory,exact,excluded,fail,fresh,hash,hostGenerate,id,isV2,json,list,member,object,parse,read,relative,requireOptimizerScope,roleTarget,same,schema,sha,text,tree,write
+  type Obj,adverse,canonical,closed,codemode,codemodeTarget,copyTree,directory,exact,excluded,fail,fresh,hash,hostGenerate,id,isV2,json,list,member,object,parse,read,relative,requireEffectfulCampaign,requireOptimizerScope,roleTarget,same,schema,sha,text,tree,write
  }
  from './contracts.js';
  import {
-  type Dependencies,assertParentHeldResult,assertSlotRecords,baseCommand,profile,brokerReceipt,hostClosed,hostCounts,matchQualification
+  type Dependencies,assertParentHeldResult,assertSlotRecords,baseCommand,profile,brokerReceipt,hostClosed,hostCounts,matchQualification,verifyBase
  }
  from './lifecycle.js';
  import {
@@ -847,6 +847,9 @@
   }
  }
  export async function adopt(loaded:Loaded,reportFile:string,approvalFile:string,destination:string,deps:Dependencies):Promise<Obj>{
+  if(loaded.dir===deps.codemodeDeployment?.campaign)fail('protected Codemode admits only baseline validation and readback');
+  requireEffectfulCampaign(loaded.c,deps.scope);
+  await verifyBase(loaded.c.base,true);
   const report=await json(reportFile);
   const evidenceFile=path.join(path.dirname(reportFile),'evidence.json');
   const recomputed=await assess(loaded,evidenceFile,deps,deps.now()+loaded.c.budget.elapsed_seconds*1000);

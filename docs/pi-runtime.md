@@ -1,8 +1,8 @@
 # Millforge: portable profiles and finite Pi runs
 
-Millforge 0.2.1 supports native profiles, opt-in Pi Codemode and optional Python
-R1. Native reasoning choices and public Luna OAuth retain their existing
-contracts. The M3 Luna OAuth proof covers its exact Linux artifact and route.
+Millforge 0.2.2 supports native profiles, opt-in Pi Codemode and
+optional Python execution. Native reasoning choices and public Luna OAuth
+retain their existing contracts. The M3 Luna OAuth proof covers its exact Linux artifact and route.
 Automatic in-run OAuth refresh remains unqualified.
 
 ## Install
@@ -11,14 +11,21 @@ The npm package requires Node 22.19.0 or newer and pins both Pi packages to
 1.4.0. The historical `millforge` Python package is distributed separately on
 PyPI.
 
+Install Millforge 0.2.2 from npm.
+
 ```sh
 prefix="$HOME/.local/millforge"
-npm install --prefix "$prefix" @millrace-ai/millforge@0.2.1
+npm install --prefix "$prefix" @millrace-ai/millforge@0.2.2
 "$prefix/node_modules/.bin/millforge" profile validate "$prefix/node_modules/@millrace-ai/millforge/profiles/generate"
 ```
 
-To install from a release tarball, pass its absolute path in place of the npm
-package name.
+To verify a staged 0.2.2 tarball, install it into a separate prefix.
+
+```sh
+prefix="$HOME/.local/millforge-candidate"
+npm install --prefix "$prefix" /absolute/path/millrace-ai-millforge-0.2.2.tgz
+"$prefix/node_modules/.bin/millforge" profile validate "$prefix/node_modules/@millrace-ai/millforge/profiles/generate"
+```
 
 From a built source tree, use `node /absolute/millforge/dist/node/src/cli.js`. Pure commands do not load Pi. Owned run and auth-command children load public Pi only after their environments exist.
 
@@ -189,23 +196,18 @@ for the scripted baseline scope.
 
 ## Optional optimizer
 
-The base package includes `bundles/millrace-ai-millforge-optimization-0.1.1.tgz`.
+Millforge 0.2.2 includes `bundles/millrace-ai-millforge-optimization-0.1.2.tgz`.
 Installing Millforge leaves that archive inert. The optimizer has no runtime
 npm dependencies. Install it into a separate prefix to use `millforge optimize`.
 
-On Linux, set `prefix` to the installed base prefix. The optimizer installs
-under `$HOME/.local/millforge-optimizer` by default. For protected Codemode,
-set `D` to the admitted private deployment directory described below.
+Set `prefix` to the installed base prefix. On Linux, set `optimizer_sha256`
+to the bundled optimizer archive digest in the release checksums.
 
 ```sh
-if [ -n "${D:-}" ]; then
-  optimizer_prefix="$D/optimizer"
-else
-  optimizer_prefix="${HOME:?Set HOME to your home directory}/.local/millforge-optimizer"
-fi
-optimizer_archive="$prefix/node_modules/@millrace-ai/millforge/bundles/millrace-ai-millforge-optimization-0.1.1.tgz"
+optimizer_prefix="${HOME:?Set HOME to your home directory}/.local/millforge-optimizer-candidate"
+optimizer_archive="$prefix/node_modules/@millrace-ai/millforge/bundles/millrace-ai-millforge-optimization-0.1.2.tgz"
 optimizer_bin="$optimizer_prefix/node_modules/.bin/millforge-optimize"
-printf '%s  %s\n' '160c6cb8919f75b24c75a9baa9f502802b715f259cdc5a01ae124d5d872d4f44' "$optimizer_archive" |
+printf '%s  %s\n' "${optimizer_sha256:?Set the verified optimizer archive digest}" "$optimizer_archive" |
   sha256sum --check --strict - &&
   npm install --prefix "$optimizer_prefix" --offline --ignore-scripts --no-audit --no-fund "$optimizer_archive" &&
   "$optimizer_bin" protocol
@@ -218,39 +220,19 @@ delegating. The `protocol` command checks the add-on identity only.
 
 ### Protected Codemode deployment
 
-A trusted non-root Linux operator owns the private, canonical directory `D` and
-its protected paths. Use restrictive permissions such as mode `0700` on `D`.
-Keep other writers, including unrelated processes with the operator's UID,
-outside this authority boundary. Use the optimizer installation layout above.
-The canonical executable determines `D`.
+Base 0.2.2 and optimizer 0.1.2 admit `prepare` and `run` for the bounded
+scripted Codemode baseline. The operator supplies the protected layout,
+matching installed package identities, campaign authority and qualification
+for that deployment. Deployed Codemode `candidate` and `adopt` remain disabled.
+Offline `inspect` and `assess` verify records against their captured identities.
 
-| Purpose | Path inside `D` |
-| --- | --- |
-| Optimizer entry point | `optimizer/node_modules/@millrace-ai/millforge-optimization/dist/src/cli.js` |
-| Operator authority | `authority/authority.json` |
-| Captured and retained campaign | `campaign` |
-
-1. Measure all five protection predicates for the exact installation. The
-   qualification receipt binds rootless networking, broker policy and request
-   counts, evaluator isolation, writer closure, and host credential exclusion.
-2. Use `millforge optimize prepare` to capture the exact bounded campaign. The
-   operator grants launch authority for the captured digest, execution root,
-   budget and expiry at the fixed authority path.
-3. Pass that authority path to `millforge optimize run --approval`. Missing or
-   mismatched qualification or authority refuses before campaign execution.
-4. Use `millforge optimize inspect` and `millforge optimize assess` on retained
-   records. The deployed reads verify the retained authority and qualification
-   and work offline after the run stops.
-
-The bundled archive preserves its original README. Use this deployment guide
-for the 0.2.1 protected layout and admission procedure.
-
-The protected proof used a Debian 13 Linux guest on Hyper-V and a scripted
-loopback peer. It covered one baseline, refusal of unauthorized and duplicate
-runs, offline inspection and assessment, accounting, and owned cleanup.
-An ordinary optimizer install can handle offline preparation and supported
-retained reads. It cannot authorize protected dispatch. Historical test-scope
-records retain their original scope.
+The released base 0.2.1 and optimizer 0.1.1 passed one protected scripted
+baseline in a Debian 13 Linux guest on Hyper-V. The proof covered refusal of
+unauthorized and duplicate runs, offline inspection and assessment, accounting,
+and owned cleanup. Protected optimizer readback requires the original captured
+base, optimizer entry and deployment layout. The archived export preserves the
+original projection. See the [0.2.1 deployment guide](https://github.com/tim-osterhus/millforge/blob/v0.2.1/docs/pi-runtime.md#protected-codemode-deployment)
+for that pair's installation and authority requirements.
 
 ## Profile v4: optional Python R1
 
@@ -276,6 +258,61 @@ Download `millforge-python-r1-0.2.1.tar.gz` and `SHA256SUMS` from the
 [GitHub release](https://github.com/tim-osterhus/millforge/releases/tag/v0.2.1).
 Verify the archive against the checksum list and follow its `README.md` to
 install the pinned wheels and admit the interpreter and bridge.
+
+## Profile v5 and context delivery
+
+Profile v5 selects agent mode, `tools: ["python_exec"]` and
+`capabilities: {"extensions":["python-exec/v1","python-context/v1"],"packages":[]}`.
+It requires the same restricted actor and keyless loopback route as profile v4.
+Use the separate context sidecar for Millforge 0.2.2. The custodian supplies a
+`millforge-python-admission/v2` manifest with bridge protocol
+`context-preload/v1`. The historical inline profile uses its v1 manifest
+and the released 0.2.1 bridge.
+
+Select context by writing the desired items in order into `request.context`.
+The first user message carries the task and an inventory with each item's
+index, UTF-8 byte length and SHA-256. The kernel receives the data before the
+first authorized cell. Read a window with
+`millforge_context_slice(index, start, end)`. It returns exact bytes, uses
+zero-based indices and excludes the end offset. The helper caps each slice
+at 16,384 bytes. The route admits up to 64 entries and 1,048,576 total context
+bytes. Input accounting still charges the full task and context.
+
+Context captures, traces and results use v6. The capture declares the
+inventory and the trace records confirmed delivery or its observed failure.
+`request.json` retains the full request. Any selected data printed by a cell
+can appear in its bounded tool observation. This profile selection works in
+finite `run` only.
+
+## Profile v6 and one Python model query
+
+R2 extends the context profile for finite agent
+runs. Select `tools: ["python_exec"]` and the exact extension tuple
+`["python-exec/v1","python-context/v1","python-query/v1"]` with `packages: []`.
+The custodian supplies a matching `millforge-python-admission/v3` manifest
+with bridge protocol `context-query/v1` and the pinned bridge and collector.
+Use the same restricted Linux actor and keyless loopback route as profile v5.
+
+An active cell may call `millforge_query(prompt)` once per invocation. The
+helper accepts 1–1,024 UTF-8 bytes of nonblank text. The host sends a single
+user message and returns up to 2,048 UTF-8 bytes of nonblank child text to the
+pending cell. The child request carries no tools or parent history. The host
+sends it without retries.
+
+The host reserves one model request and 2,048 bytes of visible output for the
+final root turn. It sends that request after the cell settles. A tool-bearing
+final root response fails before another cell starts. Refused queries and
+child failures end the invocation.
+
+Capture, trace and result use v7. `inspect` checks attempt counts, byte totals,
+settlement order and reply delivery offline. Query records retain prompt and
+reply sizes and hashes. The root receives what the cell emits as its ordinary
+tool observation.
+
+The host counts its own requests. Python keeps the network permissions of
+the run actor, so the endpoint may observe additional traffic. Use this profile
+only for private offline qualification with a scripted peer. A real route
+requires separately admitted endpoint controls.
 
 The remaining sections preserve legacy record details and M2 evidence.
 Canonical specification section 9 defines exact v2/v3 schemas and boundaries.
@@ -327,7 +364,7 @@ The source contract names capture facts without fixing all nested serialization.
 - `schema`, `request_id`, `profile_digest`, `limits`, `cwd`, `resources`, `system_prompt`, `tool_names`, `tool_schemas`, `binding`, `credential_env`, `versions`, `external_tools`.
 - Each resource is `{path,sha256,kind,size}` in authored order. Each tool schema is `{name,sha256}` in exact captured tool order.
 - Legacy v1 `binding` is `{api,version,provider_id,base_url,source_pin,compat,options}`. Version is 1 and source pin is Pi `4a080252f06caf63a525d7873c5d94d3c23887e0`. Options are exactly `{temperature,top_p,thinking,max_retries}`, matching the profile with thinking `off` and retries 0.
-- `versions` is `{millforge,pi,node,platform}`, with Millforge `0.2.1` and Pi `1.4.0` in new captures. Inspection also accepts valid `0.2.0` captures and preserves the recorded version.
+- `versions` is `{millforge,pi,node,platform}`. The candidate writes Millforge `0.2.2` and Pi `1.4.0`. Inspection accepts `0.2.0` and `0.2.1` for ordinary and Codemode record families. The historical inline Python family begins at `0.2.1`. Context-as-data records require `0.2.2`. Inspection preserves the producer saved in each record and refuses unknown versions.
 - External executable entries are `{name,path,sha256,size,stat}`; stat is `{dev,ino,mode,mtime_ms}`. Entries match only selected find/fd and grep/rg; no filesystem probe occurs during inspect.
 
 Compatibility data accepts only fields and nested types from the pinned public Pi OpenAICompletionsCompat or AnthropicMessagesCompat declarations. OpenAI authored controls remain required and must match. This validates explicitly supplied compatibility data; it does not resolve defaults. Pi's actual `getCompat`/`detectCompat` are private at this pin. That private resolved object cannot be observed through the pinned public seams. The selected v2 amendment below instead records authored intent, bounded public observations and explicit unknown internal resolution. M1 imports neither private Pi modules nor a copied compatibility resolver. Offline fixtures deliberately use fake provider/schema facts and are not runtime evidence.

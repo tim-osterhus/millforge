@@ -7,6 +7,8 @@ import {type Closure,type Obj,type Request,type Result,MillforgeError,codes,choi
 import {loadProfile,regularFile,resolveProfile,hash,publicError,type SelectionEnv} from './profile.js';
 import {artifactManifest,publishResult,requiredArtifacts} from './artifacts.js';
 import {authHome,ownedEnvironment} from './auth.js';
+import {queryBridgeProtocol} from './contracts-v7.js';
+import {contextBridgeProtocol} from './contracts-v6.js';
 import {loadPythonAdmission} from './python-r1-host.js';
 export interface ExternalTool extends Obj {name:string;path:string;sha256:string;size:number;stat:Obj}
 export interface RunOptions {profile?:string;request:string;outputDir:string;env:NodeJS.ProcessEnv;signal?:AbortSignal;authHome?:string}
@@ -43,7 +45,12 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   const profileDir=await resolveProfile(options.profile,options.env as SelectionEnv),loaded=await loadProfile(profileDir);
   const request=validateRequest(parseJson(await regularFile(options.request,32*1024*1024)),loaded.profile,loaded.digest),limits=tightenLimits(loaded.profile,request.limits);
   if(request.workspace!==null&&!((await fs.stat(request.workspace)).isDirectory()))refuse('workspace must be a directory');
-  const pythonAdmission=loaded.profile.schema==='millforge-profile/v4'?await loadPythonAdmission(options.env.MILLFORGE_PYTHON_R1_MANIFEST):undefined;
+  const pythonProtocol=loaded.profile.schema==='millforge-profile/v6'?queryBridgeProtocol:
+    loaded.profile.schema==='millforge-profile/v5'?contextBridgeProtocol:
+    loaded.profile.schema==='millforge-profile/v4'?'inline/v1':undefined;
+  const pythonAdmission=pythonProtocol
+    ? await loadPythonAdmission(options.env.MILLFORGE_PYTHON_R1_MANIFEST,pythonProtocol)
+    : undefined;
   const tools:ExternalTool[]=[];for(const name of [...new Set(loaded.profile.tools.filter(n=>n==='find'||n==='grep').map(n=>n==='find'?'fd':'rg'))].sort())tools.push(await executableIdentity(name,options.env.PATH??''));
   const credentialName=loaded.profile.schema==='millforge-profile/v1'?loaded.profile.model.credential_env:loaded.profile.model.auth.kind==='env'?loaded.profile.model.auth.name:null,credential=loaded.profile.schema==='millforge-profile/v1'&&credentialName!==null?options.env[credentialName]:undefined;if(loaded.profile.schema==='millforge-profile/v1'&&credentialName!==null&&!credential)refuse('selected credential is unavailable','AUTH_UNAVAILABLE');
   const selectedAuthHome=loaded.profile.schema!=='millforge-profile/v1'&&loaded.profile.model.auth.kind==='oauth'?authHome(options.authHome,options.env):undefined;

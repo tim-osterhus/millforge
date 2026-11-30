@@ -2,11 +2,11 @@
  import fs from 'node:fs/promises';
  import path from 'node:path';
  import {
-  type Obj,OptimizationError,adverse,campaign,canonical,closed,codemode,copyTree,directory,exact,fail,fresh,hash,hostGenerate,isV2,json,object,parse,read,requireOptimizerScope,roleTarget,same,tree,write
+  type Obj,OptimizationError,adverse,campaign,canonical,closed,codemode,copyTree,directory,exact,fail,fresh,hash,hostGenerate,json,object,parse,read,requireEffectfulCampaign,requireOptimizerScope,roleTarget,same,tree,write
  }
  from './contracts.js';
  import {
-  type Dependencies,type ProcessSpec,accessEnvironment,assertParentHeldResult,assertSlotRecords,authAdmission,baseCommand,brokerReceipt,containerClosure,evaluatorSpec,hostAdmission,hostClosed,hostCounts,hostSpec,matchQualification,notStarted,profile,qualify,stdoutResult,verifyBase,workerSpec
+  type Dependencies,type ProcessSpec,accessEnvironment,assertParentHeldResult,assertSlotRecords,authAdmission,baseCommand,brokerReceipt,containerClosure,deployedQualification,evaluatorSpec,hostAdmission,hostClosed,hostCounts,hostSpec,matchQualification,notStarted,profile,qualify,stdoutResult,verifyBase,workerSpec
  }
  from './lifecycle.js';
  import {
@@ -17,7 +17,7 @@
   assess,compatibility,fileDigest,searchLedger,validateChecks
  }
  from './evaluation.js';
- import {baseVersion,protocol} from './versions.js';
+ import {protocol} from './versions.js';
 import {deployedAuthority,deployedWorkMap,optionalProtectedRead,protectedInput,protectedPath,protectedRead,verifyDeployment} from './protected-deployment.js';
  export interface CampaignResult {
   exit:number;
@@ -76,7 +76,7 @@ import {deployedAuthority,deployedWorkMap,optionalProtectedRead,protectedInput,p
  }
  async function admitDeployedCodemode(campaignDir:string,approvalFile:string,c:Obj,deps:Dependencies){
   const paths=deps.codemodeDeployment;
-  requireOptimizerScope(c,deps.scope,paths!==undefined);
+  requireOptimizerScope(c,deps.scope,paths!==undefined,true);
   if(!paths)fail('unregistered Codemode installation');
   const dir=await directory(campaignDir);
   await verifyDeployment(paths,dir);
@@ -89,10 +89,7 @@ import {deployedAuthority,deployedWorkMap,optionalProtectedRead,protectedInput,p
   if(!same(c,parse(campaignBytes)))fail('captured campaign changed');
   const map=await deployedWorkMap(dir,c);
   const execution=c.execution;
-  await protectedInput(paths,execution.qualification.path,'file');
-  const qualificationBytes=await protectedRead(execution.qualification.path);
-  if(hash(qualificationBytes)!==execution.qualification.sha256)fail('qualification changed');
-  matchQualification(object(parse(qualificationBytes)),c,'deployed',null,true);
+  const qualificationBytes=await deployedQualification(paths,c);
   if(await optionalProtectedRead(path.join(dir,'run.json')))fail('campaign already started');
   await protectedInput(paths,c.base.prefix_path,'directory');
   await protectedInput(paths,c.base.cli_path,'file');
@@ -106,7 +103,7 @@ import {deployedAuthority,deployedWorkMap,optionalProtectedRead,protectedInput,p
  export async function runCampaign(campaignDir:string,approvalFile:string,deps:Dependencies):Promise<CampaignResult>{
   const begin=deps.now(),startedAt=new Date().toISOString();
   const initial=campaign(await json(path.join(campaignDir,'campaign.json')));
-  if(path.resolve(campaignDir)===deps.codemodeDeployment?.campaign&&!codemode(initial))fail('protected campaign root requires Codemode');
+  requireEffectfulCampaign(initial,deps.scope,path.resolve(campaignDir)===deps.codemodeDeployment?.campaign);
   const deployed=codemode(initial)&&deps.scope==='deployed'?await admitDeployedCodemode(campaignDir,approvalFile,initial,deps):null;
   const validationDeadline=Math.min(begin+initial.budget.elapsed_seconds*1000,
     deployed?deps.now()+Date.parse(deployed.approval.expires_at)-Date.now():Infinity);
@@ -127,7 +124,7 @@ import {deployedAuthority,deployedWorkMap,optionalProtectedRead,protectedInput,p
     if(hash(bytes)!==c.execution.qualification.sha256)fail('qualification changed');
     matchQualification(object(parse(bytes)),c,deps.scope,null);
    }
-  });
+  },true);
   const {c,dir,digest,map}=loaded,a=deployed?.approval??await json(approvalFile);
   exact(a,['schema','owner_id','campaign_id','campaign_digest','execution_root','budget','expires_at']);
   if(a.schema!=='millforge-optimization-authority/v1'||a.owner_id!==c.owner_id||a.campaign_id!==c.campaign_id||a.campaign_digest!==digest||a.execution_root!==dir||!Number.isFinite(Date.parse(a.expires_at))||Date.parse(a.expires_at)<=Date.now())fail('authority identity/root/expiry mismatch');
@@ -162,10 +159,8 @@ import {deployedAuthority,deployedWorkMap,optionalProtectedRead,protectedInput,p
   catch(e){
    if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;
   }
-  if(!isV2(c))fail('new runs require campaign v2','UNSUPPORTED_VERSION');
-  if(c.base.package_version!==baseVersion)fail('new runs require Millforge '+baseVersion,'UNSUPPORTED_VERSION');
   if(deps.signal?.aborted)fail('cancelled before admission','CANCELLED');
-  if(!deployed){await verifyBase(c.base);await evaluator(c);}
+  if(!deployed){await verifyBase(c.base,true);await evaluator(c);}
   const qualified=await qualify(c,deps,deadline,loaded.proposer?.digest??null,deployed?.qualificationBytes);
   authAdmission(loaded.baseline.profile,c.execution.model_endpoint.target,qualified.identity.access_modes.target);
   const host=hostGenerate(c);
@@ -178,7 +173,7 @@ import {deployedAuthority,deployedWorkMap,optionalProtectedRead,protectedInput,p
   ;
   if(deployed){
    await verifyDeployment(deployed.paths,dir);
-   await verifyBase(c.base);
+   await verifyBase(c.base,true);
    if(!(await protectedRead(path.join(dir,'campaign.json'))).equals(deployed.campaignBytes)||
       !same(map,deployed.map)||!same(await deployedWorkMap(dir,c),map)||
       !(await protectedRead(deployed.paths.authority)).equals(deployed.authorityBytes)||

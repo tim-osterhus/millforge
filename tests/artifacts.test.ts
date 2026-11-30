@@ -37,11 +37,11 @@ async function rewriteTrace(f:Fixture,result:Obj,trace:Trace[]){await fs.writeFi
 describe('immutable capture and pure inspect',()=>{
   it.each([false, true])('reads exact saved capture versions for the legacy profile (v2=%s)', async v2=>{
     const f = await fixture(false, {v2});
-    for (const millforge of ['0.2.0', '0.2.1']) {
+    for (const millforge of ['0.2.0', '0.2.1', '0.2.2']) {
       const capture = {...f.capture, versions: {...f.capture.versions, millforge}};
       expect(validateCapture(capture, f.p, f.request, f.loaded.digest).versions).toEqual(capture.versions);
     }
-    const unknown = {...f.capture, versions: {...f.capture.versions, millforge: '0.2.2'}};
+    const unknown = {...f.capture, versions: {...f.capture.versions, millforge: '0.2.3'}};
     expect(()=>validateCapture(unknown, f.p, f.request, f.loaded.digest)).toThrow('unsupported captured version');
   });
   it('round-trips saved data and stays independent of later authored changes',async()=>{const f=await fixture();await save(f);const inspected=await inspectRun(f.run);expect(inspected.result.status).toBe('completed');expect(inspected.result.counts.usage).toBeNull();f.p.instructions='later authored change';await fs.writeFile(path.join(f.dir,'profile.json'),JSON.stringify(f.p));expect((await inspectRun(f.run)).capture.system_prompt).toBe('Follow the supplied task.');await expect(createCapture(f.run,f.loaded,f.request,f.capture)).rejects.toThrow();let output='';expect(await main(['inspect','--run',f.run],{},s=>output+=s,()=>{})).toBe(0);expect(JSON.parse(output).result.request_id).toBe(f.request.request_id);});

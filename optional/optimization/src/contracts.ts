@@ -3,7 +3,7 @@ import {createHash,randomUUID} from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 export type Obj=Record<string,any>;
-import {baseVersion,piVersion} from './versions.js';
+import {baseVersion,piVersion,protocol} from './versions.js';
 
 export type Scope='test'|'deployed';
 export class OptimizationError extends Error {constructor(readonly code:string,message:string){super(message);}}
@@ -46,25 +46,34 @@ export const codemodeTarget={
 export type Target=typeof target|typeof codemodeTarget;
 export const codemode=(c:Obj):boolean=>same(c.target,codemodeTarget);
 export const roleTarget=(c:Obj,proposal:boolean):Target=>!proposal&&codemode(c)?codemodeTarget:target;
-export function requireOptimizerScope(c:Obj,scope:string,protectedCodemode=false):void {
+export function requireOptimizerScope(c:Obj,scope:string,protectedCodemode=false,effectful=false):void {
  if(!codemode(c)||scope==='test'&&!protectedCodemode)return;
+ if(effectful&&scope==='deployed'&&(!protectedCodemode||c.base.package_version!=='0.2.2'||protocol.version!=='0.1.2')){
+  fail('deployed Codemode optimization is not admitted for this pair','UNSUPPORTED_VERSION');
+ }
  if(!protectedCodemode)fail('Codemode optimization requires test scope');
  if(scope!=='deployed')fail('qualification scope mismatch');
  const limits={max_model_requests:3,max_tool_calls:5,max_work_items:1,elapsed_seconds:90,
   executor_seconds:30,proposal_seconds:null,evaluation_seconds:10};
- if(!isV2(c)||c.base.package_version!==baseVersion||c.purpose!=='baseline_validation'||
+ if(!isV2(c)||!['0.2.1','0.2.2'].includes(c.base.package_version)||c.purpose!=='baseline_validation'||
     !same(c.budget,limits)||!same(c.allowed_tools,['read','write'])||c.assets.length||
     c.mutable_fields.length||c.validation_exclusions.length||c.library!==null||c.bindings!==null||
     c.proposal_profile!==null||c.execution.proposal_execution!==null||c.execution.model_endpoint.proposal!==null){
   fail('deployed Codemode requires the bounded baseline shape');
  }
 }
+export function requireEffectfulCampaign(c:Obj,scope:Scope,protectedCodemode=false):void {
+ if(protectedCodemode&&!codemode(c))fail('protected campaign root requires Codemode');
+ requireOptimizerScope(c,scope,protectedCodemode,true);
+ if(!isV2(c))fail('campaign effects require campaign v2','UNSUPPORTED_VERSION');
+ if(c.base.package_version!==baseVersion)fail('campaign effects require Millforge '+baseVersion,'UNSUPPORTED_VERSION');
+}
 export const workIds=['baseline','general_proposal','domain_proposal','general_probe','domain_probe','compose_proposal','composed_probe'] as const;
 export const limitKeys=['model_requests','tool_calls','elapsed_seconds','model_timeout_seconds','tool_timeout_seconds','input_bytes','context_bytes','output_bytes','tool_output_bytes','trace_bytes'];
 export const requestId=(campaign:string,work:string):string=>'mfopt-'+hash(campaign+'/'+work).slice(0,40);
 export const schema=(v:Obj,name:string):void=>{if(v.schema!==name)fail('unsupported artifact schema','UNSUPPORTED_VERSION');};
 export function budget(v:unknown,purpose:string):Obj {const b=exact(v,['max_model_requests','max_tool_calls','max_work_items','elapsed_seconds','executor_seconds','proposal_seconds','evaluation_seconds']);integer(b.max_model_requests,1,purpose==='search'?35:8);integer(b.max_tool_calls,0,purpose==='search'?96:24);if(b.max_work_items!==(purpose==='search'?7:1))fail('work count differs from purpose');integer(b.elapsed_seconds,1,purpose==='search'?1200:185);integer(b.executor_seconds,6,180);integer(b.evaluation_seconds,1);if(purpose==='search')integer(b.proposal_seconds,6,60);else if(b.proposal_seconds!==null)fail('validation has no proposer');return b;}
-export function campaign(v:unknown):Obj {const c=exact(v,['schema','campaign_id','owner_id','purpose','validation_exclusions','baseline','base','proposal_profile','target','task','assets','mutable_fields','allowed_tools','library','budget','execution','bindings','adoption_destination']);member(c.schema,campaignSchemas);id(c.campaign_id);id(c.owner_id);member(c.purpose,['search','baseline_validation']);if(!same(c.target,target)&&!(isV2(c)&&codemode(c)))fail('unsupported optimizer target','UNSUPPORTED_VERSION');if(codemode(c)&&c.library!==null)fail('Codemode campaigns require null library');budget(c.budget,c.purpose);if(c.purpose==='search'&&c.validation_exclusions!==null)fail('search exclusions must be null');if(c.purpose==='baseline_validation')for(const s of list(c.validation_exclusions,256))text(s,8192,false);for(const ref of [c.baseline,...(c.proposal_profile?[c.proposal_profile]:[])]){exact(ref,['profile_path','profile_digest']);text(ref.profile_path,4096,false);sha(ref.profile_digest);}if((c.purpose==='search')!==(c.proposal_profile!==null))fail('proposer purpose mismatch');const base=exact(c.base,['cli_path','cli_sha256','prefix_path','tree_sha256','artifact_sha256','package_version','pi_version']);absolute(base.cli_path);absolute(base.prefix_path);for(const k of ['cli_sha256','tree_sha256','artifact_sha256'])sha(base[k]);if((base.package_version!=='0.2.0'&&base.package_version!==baseVersion)||base.pi_version!==piVersion)fail('base identity mismatch');exact(c.task,['id','input_dir','input_digest','evaluator_id','evaluator_path','evaluator_digest']);id(c.task.id);id(c.task.evaluator_id);for(const k of ['input_digest','evaluator_digest'])sha(c.task[k]);for(const k of ['input_dir','evaluator_path'])text(c.task[k],4096,false);for(const a of list(c.assets,128)){exact(a,['path','kind','sha256']);relative(a.path);member(a.kind,['context','skill']);sha(a.sha256);}for(const f of list(c.mutable_fields,3))member(f,['/instructions','/tools','/assets']);for(const t of list(c.allowed_tools,7))member(t,['read','bash','edit','write','grep','find','ls']);if(new Set(c.allowed_tools).size!==c.allowed_tools.length)fail('duplicate tool');if(c.library!==null){exact(c.library,['path','digest']);sha(c.library.digest);}if(c.bindings!==null){exact(c.bindings,['instance_id','run_id','graph_digest','occurrence']);sha(c.bindings.graph_digest);}absolute(c.adoption_destination);if(c.schema==='millforge-optimization-campaign/v2')executionV2(c);return c;}
+export function campaign(v:unknown):Obj {const c=exact(v,['schema','campaign_id','owner_id','purpose','validation_exclusions','baseline','base','proposal_profile','target','task','assets','mutable_fields','allowed_tools','library','budget','execution','bindings','adoption_destination']);member(c.schema,campaignSchemas);id(c.campaign_id);id(c.owner_id);member(c.purpose,['search','baseline_validation']);if(!same(c.target,target)&&!(isV2(c)&&codemode(c)))fail('unsupported optimizer target','UNSUPPORTED_VERSION');if(codemode(c)&&c.library!==null)fail('Codemode campaigns require null library');budget(c.budget,c.purpose);if(c.purpose==='search'&&c.validation_exclusions!==null)fail('search exclusions must be null');if(c.purpose==='baseline_validation')for(const s of list(c.validation_exclusions,256))text(s,8192,false);for(const ref of [c.baseline,...(c.proposal_profile?[c.proposal_profile]:[])]){exact(ref,['profile_path','profile_digest']);text(ref.profile_path,4096,false);sha(ref.profile_digest);}if((c.purpose==='search')!==(c.proposal_profile!==null))fail('proposer purpose mismatch');const base=exact(c.base,['cli_path','cli_sha256','prefix_path','tree_sha256','artifact_sha256','package_version','pi_version']);absolute(base.cli_path);absolute(base.prefix_path);for(const k of ['cli_sha256','tree_sha256','artifact_sha256'])sha(base[k]);if(!['0.2.0','0.2.1',baseVersion].includes(base.package_version)||base.pi_version!==piVersion)fail('base identity mismatch');exact(c.task,['id','input_dir','input_digest','evaluator_id','evaluator_path','evaluator_digest']);id(c.task.id);id(c.task.evaluator_id);for(const k of ['input_digest','evaluator_digest'])sha(c.task[k]);for(const k of ['input_dir','evaluator_path'])text(c.task[k],4096,false);for(const a of list(c.assets,128)){exact(a,['path','kind','sha256']);relative(a.path);member(a.kind,['context','skill']);sha(a.sha256);}for(const f of list(c.mutable_fields,3))member(f,['/instructions','/tools','/assets']);for(const t of list(c.allowed_tools,7))member(t,['read','bash','edit','write','grep','find','ls']);if(new Set(c.allowed_tools).size!==c.allowed_tools.length)fail('duplicate tool');if(c.library!==null){exact(c.library,['path','digest']);sha(c.library.digest);}if(c.bindings!==null){exact(c.bindings,['instance_id','run_id','graph_digest','occurrence']);sha(c.bindings.graph_digest);}absolute(c.adoption_destination);if(c.schema==='millforge-optimization-campaign/v2')executionV2(c);return c;}
 export const campaignSchemas=['millforge-optimization-campaign/v1','millforge-optimization-campaign/v2'] as const;
 export const isV2=(c:Obj):boolean=>c.schema==='millforge-optimization-campaign/v2';
 export const executionKeysV1=['runtime','runtime_path','runtime_sha256','runtime_version','image_digest','evaluator_image_digest','network','model_endpoint','broker','qualification'];

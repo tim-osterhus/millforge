@@ -29,11 +29,11 @@ async function saved(change?:(events:Trace[],f:Awaited<ReturnType<typeof fixture
 describe('strict profile-v3 and capture-v4',()=>{
   it('preserves the exact base versions through the v3 validation projection', async ()=>{
     const {capture, p, request} = await fixture();
-    for (const millforge of ['0.2.0', '0.2.1']) {
+    for (const millforge of ['0.2.0', '0.2.1', '0.2.2']) {
       const candidate = {...capture, versions: {...capture.versions, millforge}};
       expect(validateCapture(candidate, p, request, sha).versions).toEqual(candidate.versions);
     }
-    const unknown = {...capture, versions: {...capture.versions, millforge: '0.2.2'}};
+    const unknown = {...capture, versions: {...capture.versions, millforge: '0.2.3'}};
     expect(()=>validateCapture(unknown, p, request, sha)).toThrow('unsupported captured version');
   });
   it('accepts the exact opt-in tuple and leaves authored JSON unchanged',async()=>{const f=await fixture(),before=canonical(f.p as unknown as Obj);expect(validateProfile(f.p)).toEqual(f.p);expect(canonical(f.p as unknown as Obj)).toBe(before);});

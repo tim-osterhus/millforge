@@ -17,7 +17,7 @@ it('reads a frozen 0.2.0 campaign against its original base and refuses fresh pr
  expect(loaded.c.base).toEqual(historical.base);
  expect(await inspectCampaign(loaded)).toMatchObject({status:'prepared'});
  expect(await fs.readFile(file)).toEqual(oldBytes);
- expect(()=>contracts.campaign({...historical,base:{...historical.base,package_version:'0.2.2'}})).toThrow('base identity mismatch');
+ expect(()=>contracts.campaign({...historical,base:{...historical.base,package_version:'0.2.3'}})).toThrow('base identity mismatch');
  const fresh=path.join(f.root,'legacy-new');
  await fs.writeFile(f.author,contracts.canonical({...f.campaign,base:historical.base})+'\n');
  await expect(prepareCampaign(f.author,fresh,f.baseBin,f.deps)).rejects.toMatchObject({code:'UNSUPPORTED_VERSION'});

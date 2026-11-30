@@ -39,19 +39,19 @@ try{
  await contracts.write(declineApproval,{...(await contracts.json(approval)),destination:declined,decision:'decline'});
  await evaluation.adopt(loaded,path.join(assessed,'report.json'),declineApproval,declined,f.deps);
  try{await method.runCampaign(loaded.dir,path.join(f.root,'approval.json'),f.deps);throw new Error('rerun unexpectedly accepted');}catch(e){if(!String(e.message).includes('already started'))throw e;}
- const identity=await run('protocol',optimizer,['protocol']);if(!contracts.same(identity,{protocol:'millforge-optimization/v1',package:'@millrace-ai/millforge-optimization',version:'0.1.1'}))throw new Error('protocol mismatch');
+ const identity=await run('protocol',optimizer,['protocol']);if(!contracts.same(identity,{protocol:'millforge-optimization/v1',package:'@millrace-ai/millforge-optimization',version:'0.1.2'}))throw new Error('protocol mismatch');
  const installedManifest=await contracts.json(path.resolve(path.dirname(base),'../../../package.json'));
  assert.equal(installedManifest.name,'@millrace-ai/millforge');
- assert.equal(installedManifest.version,'0.2.1');
+ assert.equal(installedManifest.version,'0.2.2');
  const selectedTar=options['--base-tar'];
- const actualBase={cli_path:base,cli_sha256:contracts.hash(await contracts.read(base)),prefix_path:prefix,tree_sha256:(await contracts.tree(prefix,Number.MAX_SAFE_INTEGER,true)).digest,artifact_sha256:contracts.hash(selectedTar?await contracts.read(selectedTar):'qualification-bound fixture provenance; no tar bytes claimed'),package_version:'0.2.1',pi_version:'1.4.0'},authored={...f.campaign,campaign_id:'public-smoke',base:actualBase};const author=path.join(output,'public-author.json');await contracts.write(author,authored);const publicDir=path.join(output,'public-campaign');await run('lazy-prepare',base,['optimize','prepare','--campaign',author,'--output',publicDir,'--optimizer-bin',optimizer]);const prepared=await run('lazy-inspect',base,['optimize','inspect','--campaign',publicDir,'--optimizer-bin',optimizer]);if(prepared.status!=='prepared')throw new Error('pure inspection state');const publicC=await contracts.json(path.join(publicDir,'campaign.json')),publicApproval=path.join(output,'public-approval.json');await contracts.write(publicApproval,{schema:'millforge-optimization-authority/v1',owner_id:'owner',campaign_id:publicC.campaign_id,campaign_digest:contracts.hash(contracts.canonical(publicC)),execution_root:publicDir,budget:publicC.budget,expires_at:new Date(Date.now()+3600000).toISOString()});await run('production-refuses-test-scope',base,['optimize','run','--campaign',publicDir,'--approval',publicApproval,'--optimizer-bin',optimizer],2);
+ const actualBase={cli_path:base,cli_sha256:contracts.hash(await contracts.read(base)),prefix_path:prefix,tree_sha256:(await contracts.tree(prefix,Number.MAX_SAFE_INTEGER,true)).digest,artifact_sha256:contracts.hash(selectedTar?await contracts.read(selectedTar):'qualification-bound fixture provenance; no tar bytes claimed'),package_version:'0.2.2',pi_version:'1.4.0'},authored={...f.campaign,campaign_id:'public-smoke',base:actualBase};const author=path.join(output,'public-author.json');await contracts.write(author,authored);const publicDir=path.join(output,'public-campaign');await run('lazy-prepare',base,['optimize','prepare','--campaign',author,'--output',publicDir,'--optimizer-bin',optimizer]);const prepared=await run('lazy-inspect',base,['optimize','inspect','--campaign',publicDir,'--optimizer-bin',optimizer]);if(prepared.status!=='prepared')throw new Error('pure inspection state');const publicC=await contracts.json(path.join(publicDir,'campaign.json')),publicApproval=path.join(output,'public-approval.json');await contracts.write(publicApproval,{schema:'millforge-optimization-authority/v1',owner_id:'owner',campaign_id:publicC.campaign_id,campaign_digest:contracts.hash(contracts.canonical(publicC)),execution_root:publicDir,budget:publicC.budget,expires_at:new Date(Date.now()+3600000).toISOString()});await run('production-refuses-test-scope',base,['optimize','run','--campaign',publicDir,'--approval',publicApproval,'--optimizer-bin',optimizer],2);
  const refusal=commands.find(command=>command.name==='production-refuses-test-scope')?.error;
  if(refusal?.code!=='INVALID_INPUT'||refusal.message!=='qualification scope mismatch')throw new Error('production scope refusal reason differs: '+JSON.stringify(refusal));
  const publicClaims=await fs.readdir(path.join(publicDir,'claims')).catch(error=>{if(error.code==='ENOENT')return [];throw error;});
  if(publicClaims.length||await fs.stat(path.join(publicDir,'run.json')).then(()=>true,()=>false))throw new Error('production scope refusal admitted work');
 
  const checked=await run('plain-profile-validate',base,['profile','validate',destination]);if(checked.digest!==result.report.candidate_digests.composed)throw new Error('retained public profile digest differs');
- const workspace=path.join(output,'plain-workspace');await fs.mkdir(workspace);const plain=await contracts.json(path.join(destination,'profile.json')),request=path.join(output,'plain-request.json');await contracts.write(request,{schema:'millforge-request/v1',request_id:'retained-offline',profile_id:plain.profile_id,profile_digest:checked.digest,expected_mode:'agent',task:'Reply with retained result.',context:[],workspace,limits:{elapsed_seconds:20,model_timeout_seconds:15,tool_timeout_seconds:15},correlation:{}});await fs.rename(optRoot,hiddenAddon);hidden=true;const plainRun=path.join(output,'plain-run'),plainResult=await run('retained-run-addon-absent',base,['run','--profile',destination,'--request',request,'--output-dir',plainRun]);if(plainResult.status!=='completed'||plainResult.output!=='retained result')throw new Error('retained independent execution failed');const inspection=await run('plain-inspect-addon-absent',base,['inspect','--run',plainRun]);if(inspection.capture.versions.millforge!=='0.2.1'||inspection.result.counts.model_requests!==1||inspection.result.counts.cost!==null||httpRequests!==1)throw new Error('plain usage provenance differs');await fs.rename(hiddenAddon,optRoot);hidden=false;
+ const workspace=path.join(output,'plain-workspace');await fs.mkdir(workspace);const plain=await contracts.json(path.join(destination,'profile.json')),request=path.join(output,'plain-request.json');await contracts.write(request,{schema:'millforge-request/v1',request_id:'retained-offline',profile_id:plain.profile_id,profile_digest:checked.digest,expected_mode:'agent',task:'Reply with retained result.',context:[],workspace,limits:{elapsed_seconds:20,model_timeout_seconds:15,tool_timeout_seconds:15},correlation:{}});await fs.rename(optRoot,hiddenAddon);hidden=true;const plainRun=path.join(output,'plain-run'),plainResult=await run('retained-run-addon-absent',base,['run','--profile',destination,'--request',request,'--output-dir',plainRun]);if(plainResult.status!=='completed'||plainResult.output!=='retained result')throw new Error('retained independent execution failed');const inspection=await run('plain-inspect-addon-absent',base,['inspect','--run',plainRun]);if(inspection.capture.versions.millforge!=='0.2.2'||inspection.result.counts.model_requests!==1||inspection.result.counts.cost!==null||httpRequests!==1)throw new Error('plain usage provenance differs');await fs.rename(hiddenAddon,optRoot);hidden=false;
  const codemode=options['--base-tar']?await codemodeRoundTrip(actualBase):null;
  await contracts.write(path.join(output,'result.json'),{schema:'millforge-optimization-installed-smoke/v1',status:'PASS',scope:'test',method_work_items:7,method_model_requests:7,plain_model_http_requests:httpRequests,ordinary_addon_absent:true,production_test_scope_refused:true,production_scope_refusal:refusal,public_relative_assess_adopt:true,public_assessment_base_peer:{path:f.baseBin,sha256:contracts.hash(await contracts.read(f.baseBin)),synthetic:true,scope:'test'},codemode,commands,model_provider_auth_calls:0,limitations:['Native method records and public native assess/adopt base peer are synthetic. Codemode method containment, broker and evaluator use injected test peers. The model peers bind only to loopback.']});
 }finally{if(hidden)await fs.rename(hiddenAddon,optRoot);server.closeAllConnections();await new Promise(resolve=>server.close(resolve));}
@@ -162,17 +162,25 @@ async function codemodeRoundTrip(actualBase){
     ?lifecycle.runProcess(spec,signal,cleanupDeadline):f.deps.runProcess(spec,signal)
   };
   const captured=path.join(root,'captured'),cli=(name,command,args,exit=0)=>run(name,base,['optimize',command,...args,'--optimizer-bin',optimizer],exit);
-  await cli('codemode-prepare','prepare',['--campaign',f.author,'--output',captured]);
+  const deployedRefusal={code:'UNSUPPORTED_VERSION',message:'deployed Codemode optimization is not admitted for this pair'};
+  await cli('codemode-production-prepare-refused','prepare',['--campaign',f.author,'--output',captured],2);
+  assert.deepEqual(commands.at(-1).error,deployedRefusal);
+  await assert.rejects(fs.stat(captured),{code:'ENOENT'});
+  const loaded=await store.prepareCampaign(f.author,captured,base,deps);
   assert.equal((await cli('codemode-inspect-prepared','inspect',['--campaign',captured])).status,'prepared');
-  const loaded=await store.loadCampaign(captured,base,deps),approval=await f.approve(loaded);
+  const approval=await f.approve(loaded);
   const proposalFile=path.join(root,'strict-subset.json');
   await write(proposalFile,{
    schema:'millforge-optimization-proposal/v1',campaign_id:loaded.c.campaign_id,kind:'general',baseline_digest:loaded.baseline.digest,
    parent_candidates:[],instruction_text:'baseline guidance',tools:['write'],assets:[],rationale:'Keep the writer for the fixture.'
   });
-  const proposed=await cli('codemode-candidate','candidate',['--campaign',captured,'--proposal',proposalFile,'--output',path.join(root,'preview')]);
+  const preview=path.join(root,'preview');
+  await cli('codemode-production-candidate-refused','candidate',['--campaign',captured,'--proposal',proposalFile,'--output',preview],2);
+  assert.deepEqual(commands.at(-1).error,deployedRefusal);
+  await assert.rejects(fs.stat(preview),{code:'ENOENT'});
+  const proposed=await store.candidateCommand(loaded,proposalFile,preview,deps);
   await cli('codemode-production-refused','run',['--campaign',captured,'--approval',approval],2);
-  assert.deepEqual(commands.at(-1).error,{code:'INVALID_INPUT',message:'Codemode optimization requires test scope'});
+  assert.deepEqual(commands.at(-1).error,deployedRefusal);
   for(const entry of ['run.json','claims','requests','workers'])await assert.rejects(fs.stat(path.join(captured,entry)),{code:'ENOENT'});
   assert.deepEqual(requests,{});
 
@@ -226,7 +234,11 @@ async function codemodeRoundTrip(actualBase){
    campaign_digest:loaded.digest,report_digest:evaluation.fileDigest(report),candidate_digest:candidate.result.profile_digest,
    destination,expected_preimage:'absent',decision:'adopt',retention:'task_specific',library_entry:null
   });
-  await cli('codemode-adopt','adopt',['--campaign',captured,'--report',path.join(assessed,'report.json'),'--approval',authority,'--destination',destination]);
+  const reportPath=path.join(assessed,'report.json');
+  await cli('codemode-production-adopt-refused','adopt',['--campaign',captured,'--report',reportPath,'--approval',authority,'--destination',destination],2);
+  assert.deepEqual(commands.at(-1).error,deployedRefusal);
+  await assert.rejects(fs.stat(destination),{code:'ENOENT'});
+  await evaluation.adopt(loaded,reportPath,authority,destination,deps);
   const adoptedProfile=await json(path.join(destination,'profile.json'));
   assert.equal(adoptedProfile.schema,codemodeTarget.profile_schema);
   assert.deepEqual(adoptedProfile.tools,['write']);

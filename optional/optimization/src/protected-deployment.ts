@@ -27,11 +27,15 @@ export async function protectedPath(file:string,kind:'directory'|'file',owned=fa
  }
 }
 
-export async function verifyDeployment(paths:DeploymentPaths,dir:string):Promise<void> {
+export async function verifyInstallation(paths:DeploymentPaths,dir:string):Promise<void> {
  if(dir!==paths.campaign)fail('unregistered Codemode campaign root');
  await protectedPath(paths.root,'directory',true);
  if((await fs.lstat(paths.root)).mode&0o077)fail('Codemode deployment root must be private to the operator');
  await protectedPath(paths.entry,'file',true);
+}
+
+export async function verifyDeployment(paths:DeploymentPaths,dir:string):Promise<void> {
+ await verifyInstallation(paths,dir);
  await protectedPath(dir,'directory',true);
 }
 
@@ -64,9 +68,7 @@ export function deployedAuthority(bytes:Buffer,c:Obj,dir:string,asOf:number):Obj
 }
 
 /** The no-asset profile's digest and work map can both be verified before invoking the base. */
-export async function deployedWorkMap(dir:string,c:Obj):Promise<Obj> {
- if(c.baseline.profile_path!=='profiles/baseline'||c.task.input_dir!=='inputs')fail('deployed Codemode requires captured input paths');
- const bytes=await protectedRead(path.join(dir,'profiles/baseline/profile.json'));
+export function deployedBaselineMap(c:Obj,bytes:Buffer):Obj {
  const profile=object(parse(bytes));
  if(profile.schema!==c.target.profile_schema||profile.mode!=='agent'||!same(profile.tools,c.allowed_tools)||
     !same(profile.assets,[])||!same(profile.capabilities,{extensions:['pi-codemode/v1'],packages:[]})||
@@ -75,11 +77,18 @@ export async function deployedWorkMap(dir:string,c:Obj):Promise<Obj> {
     hash(canonical({profile_sha256:hash(bytes),assets:[]}))!==c.baseline.profile_digest){
   fail('deployed Codemode requires the captured read/write profile');
  }
- const map=object(parse(await protectedRead(path.join(dir,'work-map.json'))));
- if(!same(map,workMap(c,profile,null)))fail('captured work map changed');
+ const map=workMap(c,profile,null);
  const slot=map.slots[0];
  if(slot.limits.model_requests!==3||slot.limits.tool_calls!==5||slot.limits.elapsed_seconds!==30||slot.evaluation_seconds!==10){
   fail('deployed Codemode requires the bounded baseline work map');
  }
+ return map;
+}
+
+export async function deployedWorkMap(dir:string,c:Obj):Promise<Obj> {
+ if(c.baseline.profile_path!=='profiles/baseline'||c.task.input_dir!=='inputs')fail('deployed Codemode requires captured input paths');
+ const expected=deployedBaselineMap(c,await protectedRead(path.join(dir,'profiles/baseline/profile.json')));
+ const map=object(parse(await protectedRead(path.join(dir,'work-map.json'))));
+ if(!same(map,expected))fail('captured work map changed');
  return map;
 }

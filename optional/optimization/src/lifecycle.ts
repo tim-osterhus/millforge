@@ -3,8 +3,8 @@ import {spawn} from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {performance} from 'node:perf_hooks';
-import {type Obj,type Scope,type Target,OptimizationError,absolute,canonical,directory,exact,executionKeysV1,executionKeysV2,fail,hash,integer,isV2,member,parse,read,requireOptimizerScope,roleTarget,same,sha,target,tree} from './contracts.js';
-import type {DeploymentPaths} from './protected-deployment.js';
+import {type Obj,type Scope,type Target,OptimizationError,absolute,canonical,checked,directory,exact,executionKeysV1,executionKeysV2,fail,hash,integer,isV2,member,object,parse,read,requireOptimizerScope,roleTarget,same,sha,target,tree} from './contracts.js';
+import {type DeploymentPaths,protectedInput,protectedRead} from './protected-deployment.js';
 export interface ProcessSpec {executable:string;args:string[];cwd:string;env:NodeJS.ProcessEnv;deadline:number;maxOutput:number}
 export interface ProcessResult {exit:number|null;signal:string|null;stdout:string;stderr:string;pid:number|null;pid_start:string|null;pgid:number|null;closed:boolean;timedOut:boolean;cancelled:boolean}
 export interface Broker {identity():Promise<Obj>;admit(value:Obj):Promise<Obj>;close(requestId:string,deadline?:number):Promise<Obj>}
@@ -52,7 +52,23 @@ export async function profile(base:Obj,dir:string,deps:Dependencies,deadline:num
  }
  return {profile:shown.profile,digest:shown.digest,dir,assets};
 }
-export async function verifyBase(base:Obj):Promise<void>{const cli=await fs.realpath(absolute(base.cli_path)),prefix=await directory(base.prefix_path);if(cli!==base.cli_path||!cli.startsWith(prefix+path.sep)||hash(await read(cli))!==base.cli_sha256||(await tree(prefix,Number.MAX_SAFE_INTEGER,true)).digest!==base.tree_sha256)fail('base identity changed');}
+export async function verifyBase(base:Obj,effectful=false):Promise<void>{
+ const cli=await fs.realpath(absolute(base.cli_path)),prefix=await directory(base.prefix_path);
+ if(cli!==base.cli_path||!cli.startsWith(prefix+path.sep)||hash(await read(cli))!==base.cli_sha256)fail('base identity changed');
+ const installed=await tree(prefix,Number.MAX_SAFE_INTEGER,true);
+ if(installed.digest!==base.tree_sha256)fail('base identity changed');
+ if(effectful){
+  const manifest='node_modules/@millrace-ai/millforge/package.json';
+  const captured=installed.files.find(file=>file.path===manifest&&file.type==='file');
+  if(!captured)fail('installed Millforge package metadata is missing','UNSUPPORTED_VERSION');
+  const bytes=await read(await checked(prefix,manifest),1048576);
+  if(hash(bytes)!==captured.value)fail('installed Millforge package metadata changed');
+  const packageMetadata=object(parse(bytes));
+  if(packageMetadata.name!=='@millrace-ai/millforge'||packageMetadata.version!==base.package_version){
+   fail('installed Millforge package version or name differs from campaign','UNSUPPORTED_VERSION');
+  }
+ }
+}
 /** One strict matcher for runtime qualification and pure evidence assessment; v1 keeps its original fields. */
 export function matchQualification(q:Obj,c:Obj,scope:string,proposerDigest:string|null,protectedCodemode=false):Obj {
  const v2=isV2(c);exact(q,v2?['schema','scope','base','execution','host_facts','evaluator','proposal_profile_digest','checks']:['schema','scope','base','execution','host_facts','checks']);
@@ -63,6 +79,15 @@ export function matchQualification(q:Obj,c:Obj,scope:string,proposerDigest:strin
  if(v2){const ev=exact(q.evaluator,['evaluator_id','evaluator_digest','mode']);if(ev.evaluator_id!==c.task.evaluator_id||ev.evaluator_digest!==c.task.evaluator_digest||ev.mode!=='data_only')fail('qualification evaluator mismatch');const expected=c.purpose==='baseline_validation'?null:c.proposal_profile.profile_digest;if(q.proposal_profile_digest!==expected||proposerDigest!==null&&proposerDigest!==expected)fail('qualification proposer mismatch');}
  const checks=exact(q.checks,['closed_egress','broker_accounting','evaluator_isolation','writer_closure','host_credentials_denied']);if(Object.values(checks).some(v=>v!==true))fail('protection unproven');return q;
 }
+export async function deployedQualification(paths:DeploymentPaths,c:Obj):Promise<Buffer> {
+ const ref=c.execution.qualification;
+ await protectedInput(paths,ref.path,'file');
+ const bytes=await protectedRead(ref.path);
+ if(hash(bytes)!==ref.sha256)fail('qualification changed');
+ matchQualification(object(parse(bytes)),c,'deployed',null,true);
+ return bytes;
+}
+
 /** Parent-held copy of the public base run stdout Result in the expected slot family. */
 export function stdoutResult(stdout:string,expectedSchema:Target['result_schema']=target.result_schema):Obj {
  let value:Obj;
@@ -87,7 +112,7 @@ export function assertSlotRecords(inspected:Obj,c:Obj,slot:Obj,profileDigest:str
 }
 async function command(execution:Obj,args:string[],deps:Dependencies,deadline:number):Promise<Obj|Obj[]>{const r=await deps.runProcess(processSpec(execution.runtime_path,args,path.dirname(execution.runtime_path),deadline,execution.host_environment??{}),deps.signal);if(r.exit!==0||!r.closed||r.timedOut||r.cancelled)fail('Podman inspection failed','IO_ERROR');return parse(r.stdout);}
 export async function qualify(c:Obj,deps:Dependencies,deadline:number,proposerDigest:string|null=null,admittedBytes?:Buffer):Promise<{qualification:Obj;broker:Broker;identity:Obj}>{
- requireOptimizerScope(c,deps.scope,admittedBytes!==undefined);
+ requireOptimizerScope(c,deps.scope,admittedBytes!==undefined,true);
  const e=exact(c.execution,isV2(c)?executionKeysV2:executionKeysV1);if(e.runtime!=='podman')fail('unsupported runtime');absolute(e.runtime_path);if(hash(await read(e.runtime_path))!==e.runtime_sha256)fail('runtime changed');for(const key of ['image_digest','evaluator_image_digest'])if(!/^sha256:[a-f0-9]{64}$/.test(e[key]))fail('immutable image digest required');
  const qualificationBytes=admittedBytes??await read(e.qualification.path);if(hash(qualificationBytes)!==e.qualification.sha256)fail('qualification changed');
  const q=exactObject(parse(qualificationBytes));matchQualification(q,c,deps.scope,proposerDigest,admittedBytes!==undefined);

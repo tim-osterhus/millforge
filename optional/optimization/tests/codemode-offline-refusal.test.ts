@@ -54,7 +54,7 @@ describe('Codemode run refusal before effects',()=>{
    const f=await setup({qualificationPatch:{scope:receiptScope}}),loaded=await f.prepare();
    f.calls.length=0;
    const deps={...f.deps,scope:dispatchScope,broker:()=>{throw Error('broker called');}};
-   await expect(runCampaign(loaded.dir,await f.approve(loaded),deps)).rejects.toThrow('requires test scope');
+   await expect(runCampaign(loaded.dir,await f.approve(loaded),deps)).rejects.toThrow(dispatchScope==='deployed'?'deployed Codemode optimization is not admitted':'requires test scope');
    expect(f.calls).toHaveLength(0);
    expect(f.claims.size).toBe(0);
    await expect(fs.stat(path.join(loaded.dir,'run.json'))).rejects.toMatchObject({code:'ENOENT'});
@@ -68,7 +68,7 @@ describe('Codemode run refusal before effects',()=>{
    f.campaign.budget={max_model_requests:3,max_tool_calls:5,max_work_items:1,elapsed_seconds:90,executor_seconds:30,proposal_seconds:null,evaluation_seconds:10};
    await replace(f.author,f.campaign);
    const captured=await f.prepare(),approval=await f.approve(captured);
-   expect(captured.c.base.package_version).toBe('0.2.1');
+   expect(captured.c.base.package_version).toBe('0.2.2');
    const authority=await json(approval);
    if(scenario==='missing')await fs.unlink(approval);
    if(scenario==='expired')await replace(approval,{...authority,expires_at:'2000-01-01T00:00:00Z'});
@@ -76,7 +76,7 @@ describe('Codemode run refusal before effects',()=>{
    if(scenario==='changed-digest')await replace(approval,{...authority,campaign_digest:hash('changed')});
    const before=(await contracts.tree(captured.dir)).digest,cli=fixtureCli(f,captured.dir);
    f.calls.length=0;
-   expect(await cli('run',['--approval',approval])).toMatchObject(scopeRefusal);
+   expect(await cli('run',['--approval',approval])).toMatchObject({exit:2,stdout:null,stderr:{code:'UNSUPPORTED_VERSION',message:'deployed Codemode optimization is not admitted for this pair'}});
    expect(f.calls).toHaveLength(0);
    expect(f.claims.size).toBe(0);
    expect((await contracts.tree(captured.dir)).digest).toBe(before);
