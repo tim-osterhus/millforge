@@ -61,6 +61,25 @@ describe('pi-host::explicit_resources and settlement',()=>{
   it('rejects an ID reused across native tool turns before its second effect',async()=>{
     const f=await scenario((_body,index,res)=>completion(res,'',[{index:0,id:'same',type:'function',function:{name:'write',arguments:JSON.stringify({path:index===0?'first':'second',content:'x'})}}]),{tools:['write']});const records=(await fs.readFile(path.join(f.outputDir,'trace.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));expect(f.exit,JSON.stringify(records.map(r=>({kind:r.kind,call_id:r.payload.call_id})))).not.toBe(0);expect(f.bodies).toHaveLength(2);expect(records.filter(r=>r.kind==='tool_start').map(r=>r.payload.call_id)).toEqual(['same']);expect(await fs.readFile(path.join(f.workspace,'first'),'utf8')).toBe('x');await expect(fs.lstat(path.join(f.workspace,'second'))).rejects.toThrow();expect((await f.inspect()).result.status).toBe('failed');
   },20000);
+  it('identifies an unsupported terminal outcome without echoing the model response', async () => {
+    const fixture = await scenario((_body, _index, response) => {
+      completion(response, '{"terminal_result":"output","note":"private fixture text"}');
+    }, {
+      profile(profile) {
+        profile.terminal = {
+          format: 'json-object', required_keys: ['terminal_result'],
+          outcome_key: 'terminal_result', outcomes: ['COMPLETE']
+        };
+      }
+    });
+    expect(fixture.exit).toBe(3);
+    expect(fixture.bodies).toHaveLength(1);
+    const {result} = await fixture.inspect();
+    expect(result.output).toBeNull();
+    expect(result.diagnostic).toEqual({
+      code: 'INVALID_TERMINAL', message: 'domain outcome for terminal_result is unsupported'
+    });
+  }, 20000);
   it('preserves native validation of schema-invalid arguments without an effect',async()=>{
     const f=await scenario((_body,index,res)=>index===0?completion(res,'',[{index:0,id:'bad',type:'function',function:{name:'write',arguments:'{"path":"must-not-exist"}'}}]):completion(res),{tools:['write']});expect(f.exit,f.stderr).toBe(0);const saved=await f.inspect();expect(saved.result.counts.tool_calls).toBe(1);expect(await fs.readdir(f.workspace)).toEqual(['AGENTS.md']);
   },20000);

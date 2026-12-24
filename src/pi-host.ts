@@ -366,7 +366,13 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     if(query)observeStop();
     if(problem)throw problem;if(controller.signal.aborted)refuse(signal.aborted?'invocation cancelled':'work deadline expired',signal.aborted?'CANCELLED':'TIMEOUT');
     if(!finalText.trim()||bytes(finalText)>limits.output_bytes)refuse('invalid terminal text','INVALID_TERMINAL');outputBytes=Math.max(outputBytes,bytes(finalText));
-    try{output=loaded.profile.terminal.format==='text'?finalText:parseJson(finalText);domain=validateTerminal(output,{...loaded.profile,limits});}catch{refuse('terminal shape did not match','INVALID_TERMINAL');}
+    try {
+      output = loaded.profile.terminal.format === 'text' ? finalText : parseJson(finalText);
+      domain = validateTerminal(output, {...loaded.profile, limits});
+    } catch (error) {
+      const reason = error instanceof MillforgeError ? error.message : 'terminal shape did not match';
+      refuse(reason, 'INVALID_TERMINAL');
+    }
   }catch(error){problem=problem??binding?.query?.failure()??publicError(error);if(signal.aborted&&!codemode&&!python)problem=new MillforgeError('CANCELLED','invocation cancelled');else if(!codemode&&!python&&performance.now()>=deadline&&['IO_ERROR','CANCELLED','TIMEOUT','PROVIDER_ERROR'].includes(problem.code))problem=new MillforgeError('TIMEOUT','work deadline expired');controller.abort();}
   finally{clearTimeout(deadlineTimer);signal.removeEventListener('abort',cancel);await clean();}
   if(!trace||!binding){const failure=problem??new MillforgeError('IO_ERROR','capture was not established');if(successor){await fs.rm(path.join(input.dir,'profile'),{recursive:true,force:true});await fs.rm(path.join(input.dir,'request.json'),{force:true});await fs.writeFile(path.join(input.dir,'diagnostic.json'),JSON.stringify({schema:'millforge-admission-diagnostic/v1',request_id:input.request.request_id,code:failure.code,message:failure.message})+'\n',{flag:'wx',mode:0o600});}throw failure;}

@@ -254,7 +254,8 @@ export function validateTerminal(value: Json, profile: Profile): string|null {
   const t=profile.terminal;
   if (t.format==='text') { text(value,profile.limits.output_bytes,'terminal text',false); return null; }
   const out=object(value,'terminal output'); if (bytes(canonical(out))>profile.limits.output_bytes || t.required_keys.some(k=>!Object.hasOwn(out,k))) refuse('invalid terminal output','INVALID_TERMINAL');
-  if (t.outcome_key!==null) return choice(out[t.outcome_key],t.outcomes,'domain outcome'); return null;
+  if (t.outcome_key === null) return null;
+  return choice(out[t.outcome_key], t.outcomes, `domain outcome for ${t.outcome_key}`);
 }
 function timestamp(value: unknown): number { const v=text(value,64,'timestamp',false);if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(v)||!Number.isFinite(Date.parse(v)))refuse('RFC3339 UTC timestamp required');return Date.parse(v); }
 export function validateResult(value: unknown, profile: Profile, request: Request, capture: Capture): Result {
