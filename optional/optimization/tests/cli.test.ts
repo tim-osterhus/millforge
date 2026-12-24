@@ -19,8 +19,8 @@ describe('optional public command boundary',()=>{
 
  const effectfulCommands=['prepare','run','candidate','adopt'] as const;
  const mismatches=[
-  {capturedVersion:'0.2.1',message:'campaign effects require Millforge 0.2.2'},
-  {capturedVersion:'0.2.2',message:'installed Millforge package version or name differs from campaign'},
+  {capturedVersion:'0.2.1',message:'campaign effects require Millforge 0.2.3'},
+  {capturedVersion:'0.2.3',message:'installed Millforge package version or name differs from campaign'},
  ];
  const refusals=effectfulCommands.flatMap(command=>mismatches.map(mismatch=>({command,...mismatch})));
  it.each(refusals)('refuses $command with captured base $capturedVersion and an installed 0.2.1 base',async({command,capturedVersion,message})=>{

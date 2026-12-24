@@ -5,10 +5,10 @@ const roots:string[]=[],pending=new Set<Promise<void>>();
 // A Vitest case timeout does not cancel its async body; join it before removing fixtures.
 function joined(body:(...args:any[])=>Promise<void>):(...args:any[])=>Promise<void>{return(...args:any[])=>{const work=body(...args);pending.add(work);void work.then(()=>pending.delete(work),()=>pending.delete(work));return work;};}
 afterEach(async()=>{await Promise.allSettled([...pending]);for(const p of roots.splice(0))await fs.rm(p,{recursive:true,force:true});},30000);async function setup(options:any={}){const root=await fs.mkdtemp(path.join(tmpdir(),'mfopt-store-'));roots.push(root);return makeHarness(root,{...contracts,prepareCampaign},options) as Promise<any>;}
-it('reads a frozen 0.2.0 campaign against its original base and refuses fresh preparation or dispatch', async ()=>{
+it.each(['0.2.0','0.2.1','0.2.2'])('reads a frozen %s campaign against its original base and refuses fresh preparation or dispatch', async version=>{
  const f=await setup({validation:true});
  const current=await f.prepare(),file=path.join(current.dir,'campaign.json');
- const historical={...current.c,base:{...current.c.base,package_version:'0.2.0'}};
+ const historical={...current.c,base:{...current.c.base,package_version:version}};
  const historicalMap=contracts.workMap(historical,current.baseline.profile,null);
  const oldBytes=Buffer.from(contracts.canonical(historical)+'\n');
  await fs.writeFile(file,oldBytes);
@@ -17,7 +17,7 @@ it('reads a frozen 0.2.0 campaign against its original base and refuses fresh pr
  expect(loaded.c.base).toEqual(historical.base);
  expect(await inspectCampaign(loaded)).toMatchObject({status:'prepared'});
  expect(await fs.readFile(file)).toEqual(oldBytes);
- expect(()=>contracts.campaign({...historical,base:{...historical.base,package_version:'0.2.3'}})).toThrow('base identity mismatch');
+ expect(()=>contracts.campaign({...historical,base:{...historical.base,package_version:'0.2.4'}})).toThrow('base identity mismatch');
  const fresh=path.join(f.root,'legacy-new');
  await fs.writeFile(f.author,contracts.canonical({...f.campaign,base:historical.base})+'\n');
  await expect(prepareCampaign(f.author,fresh,f.baseBin,f.deps)).rejects.toMatchObject({code:'UNSUPPORTED_VERSION'});
@@ -27,6 +27,11 @@ it('reads a frozen 0.2.0 campaign against its original base and refuses fresh pr
  expect(f.claims.size).toBe(0);
  await fs.appendFile(f.baseBin,'// changed base\n');
  await expect(loadCampaign(current.dir,f.baseBin,f.deps)).rejects.toThrow('base identity changed');
+});
+it('refuses a new campaign when the installed Pi differs from its target', async ()=>{
+ const f=await setup({validation:true,installedPi:'1.11.0'});
+ await expect(prepareCampaign(f.author,path.join(f.root,'other-pi'),f.baseBin,f.deps)).rejects.toThrow('installed Pi package version or name differs from campaign');
+ expect(f.claims.size).toBe(0);
 });
 async function approval(f:any,loaded:any,report:any,dest:string,decision='adopt',retention='task_specific',entry:any=null){const a={schema:'millforge-optimization-adoption/v1',owner_id:'owner',campaign_id:loaded.c.campaign_id,campaign_digest:loaded.digest,report_digest:fileDigest(report),candidate_digest:retention==='library_entry'?entry.profile_digest:report.recommendation==='baseline'?loaded.baseline.digest:report.candidate_digests[report.recommendation]??null,destination:dest,expected_preimage:'absent',decision,retention,library_entry:entry};const file=path.join(f.root,'approval-'+path.basename(dest)+'.json');await contracts.write(file,a);return file;}
 async function executed(f:any){const loaded=await f.prepare(),run=await runCampaign(loaded.dir,await f.approve(loaded),f.deps);expect(run.exit,JSON.stringify(run.report)).toBe(0);return {loaded,report:run.report};}

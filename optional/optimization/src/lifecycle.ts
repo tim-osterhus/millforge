@@ -58,14 +58,18 @@ export async function verifyBase(base:Obj,effectful=false):Promise<void>{
  const installed=await tree(prefix,Number.MAX_SAFE_INTEGER,true);
  if(installed.digest!==base.tree_sha256)fail('base identity changed');
  if(effectful){
-  const manifest='node_modules/@millrace-ai/millforge/package.json';
-  const captured=installed.files.find(file=>file.path===manifest&&file.type==='file');
-  if(!captured)fail('installed Millforge package metadata is missing','UNSUPPORTED_VERSION');
-  const bytes=await read(await checked(prefix,manifest),1048576);
-  if(hash(bytes)!==captured.value)fail('installed Millforge package metadata changed');
-  const packageMetadata=object(parse(bytes));
-  if(packageMetadata.name!=='@millrace-ai/millforge'||packageMetadata.version!==base.package_version){
-   fail('installed Millforge package version or name differs from campaign','UNSUPPORTED_VERSION');
+  const packages=[['Millforge','@millrace-ai/millforge',base.package_version],
+   ['Pi','@earendil-works/pi-coding-agent',base.pi_version],['Pi','@earendil-works/pi-ai',base.pi_version]] as const;
+  for(const [label,name,version] of packages){
+   const manifest='node_modules/'+name+'/package.json';
+   const captured=installed.files.find(file=>file.path===manifest&&file.type==='file');
+   if(!captured)fail(`installed ${label} package metadata is missing`,'UNSUPPORTED_VERSION');
+   const bytes=await read(await checked(prefix,manifest),1048576);
+   if(hash(bytes)!==captured.value)fail(`installed ${label} package metadata changed`);
+   const packageMetadata=object(parse(bytes));
+   if(packageMetadata.name!==name||packageMetadata.version!==version){
+    fail(`installed ${label} package version or name differs from campaign`,'UNSUPPORTED_VERSION');
+   }
   }
  }
 }

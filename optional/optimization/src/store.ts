@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import {type Obj,absolute,budget,canonical,campaign,checked,codemode,copyTree,directory,exact,excluded,fail,fresh,hash,id,integer,json,list,member,object,parse,read,relative,requireEffectfulCampaign,requireOptimizerScope,roleTarget,same,schema,sha,text,tree,workIds,workMap,write} from './contracts.js';
 import {type Dependencies,baseCommand,deployedQualification,matchQualification,profile,verifyBase} from './lifecycle.js';
-import {protocol} from './versions.js';
+import {pairedOptimizers,protocol} from './versions.js';
 import {type DeploymentPaths,deployedAuthority,deployedBaselineMap,deployedWorkMap,deploymentPaths,optionalProtectedRead,protectedInput,protectedRead,verifyDeployment,verifyInstallation} from './protected-deployment.js';
 export interface Loaded {dir:string;c:Obj;digest:string;map:Obj;baseline:Awaited<ReturnType<typeof profile>>;proposer:Awaited<ReturnType<typeof profile>>|null;protectedCodemode?:true}
 export const resolveRef=(root:string,ref:string):string=>path.isAbsolute(ref)?ref:path.resolve(root,ref);
@@ -81,8 +81,7 @@ async function verifyDeployedReadback(dir:string,c:Obj,paths:DeploymentPaths,evi
  const map=await deployedWorkMap(dir,c);
  const run=await verifyRun(dir,c,await protectedRead(path.join(dir,'run.json')));
  const optimizer={path:paths.entry,sha256:hash(await protectedRead(paths.entry)),...protocol};
- const pairedVersion=c.base.package_version==='0.2.1'?'0.1.1':'0.1.2';
- if(optimizer.version!==pairedVersion||!same(run.optimizer,optimizer))fail('retained optimizer identity mismatch');
+ if(optimizer.version!==pairedOptimizers[c.base.package_version]||!same(run.optimizer,optimizer))fail('retained optimizer identity mismatch');
  const authority=await protectedRead(path.join(dir,'receipts/authority.json'));
  if(hash(authority)!==run.authority_sha256)fail('captured authority changed');
  const approval=deployedAuthority(authority,c,dir,Date.parse(run.started_at));

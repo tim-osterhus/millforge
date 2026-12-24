@@ -27,7 +27,7 @@ describe('standalone M1 CLI',()=>{
   });
 });
 
-const identity={protocol:'millforge-optimization/v1',package:'@millrace-ai/millforge-optimization',version:'0.1.2'};
+const identity={protocol:'millforge-optimization/v1',package:'@millrace-ai/millforge-optimization',version:'0.1.3'};
 async function fakeOptimizer(root:string,options:{response?:string;exit?:number;hangProtocol?:boolean;wait?:boolean;protocolExit?:number;mutate?:boolean;cleanupExit?:number;splitOutput?:boolean}={}){
   const bin=path.join(root,'millforge-optimize'),calls=path.join(root,'calls.jsonl'),ready=path.join(root,'ready');
   const marker=path.join(root,'cleanup-marker'),signals=path.join(root,'signals.jsonl');

@@ -11,16 +11,16 @@ import {inspectCapturedCampaign,prepareCampaign,verifyCodemodeAssessmentScope} f
 import {makeHarness} from './fixtures/fake-process.mjs';
 
 // Use the historical protocol identity only to exercise the retained verifier past its entry gate.
-const identity=vi.hoisted(()=>({historical:false}));
+const identity=vi.hoisted(()=>({historical:undefined as string|undefined}));
 vi.mock('../src/versions.js',async importOriginal=>{
  const original=await importOriginal<typeof import('../src/versions.js')>();
- return {...original,protocol:{...original.protocol,get version(){return identity.historical?'0.1.1':original.protocol.version;}}};
+ return {...original,protocol:{...original.protocol,get version(){return identity.historical??original.protocol.version;}}};
 });
 
 const {canonical,hash,json,read,tree,write}=contracts;
 const roots:string[]=[];
 afterEach(async()=>{
- identity.historical=false;
+ identity.historical=undefined;
  vi.restoreAllMocks();
  for(const root of roots.splice(0))await fs.rm(root,{recursive:true,force:true});
 });
@@ -76,12 +76,14 @@ describe('protected Codemode compatibility gate',()=>{
 
  it('admits bounded current effects and keeps historical readback available',async()=>{
   const {loaded}=await setup();
-  const historic={...loaded.c,base:{...loaded.c.base,package_version:'0.2.1'}};
-  expect(()=>contracts.requireOptimizerScope(historic,'deployed',true)).not.toThrow();
   expect(()=>contracts.requireEffectfulCampaign(loaded.c,'deployed',true)).not.toThrow();
-  expect(()=>contracts.requireEffectfulCampaign(historic,'deployed',true)).toThrow('not admitted for this pair');
+  for(const package_version of ['0.2.1','0.2.2']){
+   const historic={...loaded.c,base:{...loaded.c.base,package_version}};
+   expect(()=>contracts.requireOptimizerScope(historic,'deployed',true)).not.toThrow();
+   expect(()=>contracts.requireEffectfulCampaign(historic,'deployed',true)).toThrow('not admitted for this pair');
+  }
   expect(()=>contracts.requireEffectfulCampaign({...loaded.c,allowed_tools:['read']},'deployed',true)).toThrow('bounded baseline shape');
-  identity.historical=true;
+  identity.historical='0.1.1';
   expect(()=>contracts.requireEffectfulCampaign(loaded.c,'deployed',true)).toThrow('not admitted for this pair');
  });
 });
@@ -145,12 +147,13 @@ describe.skipIf(process.platform!=='linux'||process.getuid?.()===0)('current pro
  });
 });
 
-async function historicalReadback(){
+const historicalPairs=[['0.2.1','0.1.1'],['0.2.2','0.1.2']] as const;
+async function historicalReadback([baseVersion,optimizerVersion]:readonly [string,string]=historicalPairs[0]){
  const {f,paths,loaded,broker}=await setup(await fs.realpath(homedir()));
  const dir=loaded.dir;
  const manifest=path.join(f.campaign.base.prefix_path,'node_modules/@millrace-ai/millforge/package.json');
- await fs.writeFile(manifest,canonical({name:'@millrace-ai/millforge',version:'0.2.1'})+'\n');
- const base={...loaded.c.base,package_version:'0.2.1',tree_sha256:(await tree(loaded.c.base.prefix_path,Number.MAX_SAFE_INTEGER,true)).digest};
+ await fs.writeFile(manifest,canonical({name:'@millrace-ai/millforge',version:baseVersion})+'\n');
+ const base={...loaded.c.base,package_version:baseVersion,tree_sha256:(await tree(loaded.c.base.prefix_path,Number.MAX_SAFE_INTEGER,true)).digest};
  const q={...await json(loaded.c.execution.qualification.path),base};
  const qualification=Buffer.from(canonical(q)+'\n');
  const c:contracts.Obj={...loaded.c,base,execution:{...loaded.c.execution,qualification:{...loaded.c.execution.qualification,sha256:hash(qualification)}}};
@@ -167,7 +170,7 @@ async function historicalReadback(){
   schema:'millforge-optimization-run/v1',campaign_id:c.campaign_id,campaign_digest:map.campaign_digest,
   execution_root:dir,authority_sha256:hash(authorityBytes),started_at:started,elapsed_seconds:c.budget.elapsed_seconds,
   optimizer:{path:paths.entry,sha256:hash(await read(paths.entry)),protocol:'millforge-optimization/v1',
-   package:'@millrace-ai/millforge-optimization',version:'0.1.1'},
+   package:'@millrace-ai/millforge-optimization',version:optimizerVersion},
  });
  const slot=map.slots[0];
  if(!slot)throw new Error('missing fixture baseline');
@@ -191,12 +194,12 @@ async function historicalReadback(){
 }
 
 describe.skipIf(process.platform!=='linux'||process.getuid?.()===0)('historical protected Codemode readback',()=>{
- it('rejects the original optimizer identity with the current protocol and verifies retained receipts with the historical protocol fixture',async()=>{
-  const {f,paths,dir,c,evidence,broker,deps}=await historicalReadback();
+ it.each(historicalPairs)('rejects the original identity of pair %s / %s with the current protocol and verifies it with the historical protocol fixture',async(baseVersion,optimizerVersion)=>{
+  const {f,paths,dir,c,evidence,broker,deps}=await historicalReadback([baseVersion,optimizerVersion]);
   await expect(verifyCodemodeAssessmentScope(dir,c,evidence,paths)).rejects.toThrow('retained optimizer identity mismatch');
   await expect(inspectCapturedCampaign(dir,f.baseBin,deps)).rejects.toThrow('retained optimizer identity mismatch');
   expect(f.calls).toHaveLength(0);
-  identity.historical=true;
+  identity.historical=optimizerVersion;
   const before=(await tree(dir)).digest;
   await expect(verifyCodemodeAssessmentScope(dir,c,evidence,paths)).resolves.toBe(true);
   await expect(inspectCapturedCampaign(dir,f.baseBin,deps)).resolves.toMatchObject({status:'uncertain'});
@@ -213,7 +216,7 @@ describe.skipIf(process.platform!=='linux'||process.getuid?.()===0)('historical 
   ['other-evidence','assessment requires fixed retained evidence'],
  ] as const)('refuses changed historical %s before base or broker calls',async(change,message)=>{
   const {f,paths,dir,c,receipt,evidence,broker,deps}=await historicalReadback();
-  identity.historical=true;
+  identity.historical='0.1.1';
   let root=dir,selected=evidence;
   if(change==='entry')await fs.appendFile(paths.entry,' ');
   if(change==='authority')await fs.appendFile(receipt('authority'),' ');

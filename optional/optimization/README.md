@@ -1,6 +1,6 @@
-# Millforge optimization 0.1.2
+# Millforge optimization 0.1.3
 
-Optional finite profile optimization for Millforge 0.2.2 and Pi 1.4.0. Base
+Optional finite profile optimization for Millforge 0.2.3 and Pi 1.4.0. Base
 commands, builds and retained profiles work without this package.
 
 The fixed method runs baseline, general proposal, domain proposal, general probe,
@@ -31,9 +31,10 @@ OAuth billing remains unknown. Search expense and ordinary execution are
 separate. Library promotion requires fresh paired validation and scoped evidence.
 
 `prepare`, `run`, `candidate` and `adopt` require campaign v2 and a verified
-Millforge 0.2.2 installation. The base CLI and npm prefix tree must match the
-campaign digests. The installed package manifest must report the captured
-version. For `inspect` or evidence-only `assess` of a 0.2.0 or 0.2.1 campaign,
+Millforge 0.2.3 installation. The base CLI and npm prefix tree must match the
+campaign digests. The installed Millforge and Pi package manifests must report
+the captured versions. For `inspect` or evidence-only `assess` of a 0.2.0, 0.2.1
+or 0.2.2 campaign,
 invoke `millforge-optimize` directly with the original captured `--base-bin`.
 Campaign v2 selects a complete `target` tuple for the baseline and probes. Both
 tuples use `millforge-request/v1`, binding version 2 and Pi 1.4.0.
@@ -60,7 +61,7 @@ wrapper and nested starts once each.
 O3-C2 has bounded offline Linux acceptance with a loopback fake model and
 injected protection peers. Codemode test dispatch requires test-scope
 dependencies and qualification. The production CLI admits `prepare` and `run`
-for the bounded scripted Codemode baseline with base 0.2.2 and optimizer 0.1.2.
+for the bounded scripted Codemode baseline with base 0.2.3 and optimizer 0.1.3.
 The operator supplies protected deployment authority and qualification.
 Deployed Codemode `candidate` and `adopt` remain disabled. Public `inspect` and
 `assess` verify records against their captured base, optimizer and layout.

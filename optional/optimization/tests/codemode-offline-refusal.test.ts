@@ -68,7 +68,7 @@ describe('Codemode run refusal before effects',()=>{
    f.campaign.budget={max_model_requests:3,max_tool_calls:5,max_work_items:1,elapsed_seconds:90,executor_seconds:30,proposal_seconds:null,evaluation_seconds:10};
    await replace(f.author,f.campaign);
    const captured=await f.prepare(),approval=await f.approve(captured);
-   expect(captured.c.base.package_version).toBe('0.2.2');
+   expect(captured.c.base.package_version).toBe('0.2.3');
    const authority=await json(approval);
    if(scenario==='missing')await fs.unlink(approval);
    if(scenario==='expired')await replace(approval,{...authority,expires_at:'2000-01-01T00:00:00Z'});
