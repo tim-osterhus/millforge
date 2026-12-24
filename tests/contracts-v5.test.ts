@@ -202,13 +202,30 @@ describe('Python context records', () => {
     const {p, request, capture} = await records();
     const selected = validateProfile({...p, schema: 'millforge-profile/v5', capabilities: contextCapabilities});
     const preload = contextCapture(capture, request.context);
-    expect(validateCapture(preload, selected, request, sha)).toEqual(preload);
-    for (const millforge of ['0.2.1', '0.2.3']) {
+    for (const millforge of ['0.2.2', '0.2.3']) {
+      const admitted = {...preload, versions: {...preload.versions, millforge}};
+      expect(validateCapture(admitted, selected, request, sha)).toEqual(admitted);
+    }
+    for (const millforge of ['0.2.1', '0.2.4']) {
       expect(() => validateCapture({...preload, versions: {...preload.versions, millforge}}, selected, request, sha))
         .toThrow('unsupported Python context record producer or family');
     }
     expect(() => validateCapture(preload, p, request, sha)).toThrow('record/profile family mismatch');
     expect(() => validateCapture(capture, selected, request, sha)).toThrow('unsupported Python context record producer or family');
+  });
+
+  it('reads query records only from 0.2.2 and 0.2.3', async () => {
+    const {p, request, capture} = await records();
+    const selected = validateProfile({...p, schema: 'millforge-profile/v6',
+      capabilities: {extensions: [...contextCapabilities.extensions, 'python-query/v1'], packages: []}});
+    const context = contextCapture(capture, request.context);
+    const query = {...context, schema: 'millforge-capture/v7', request_query: requestQuery,
+      python: {...context.python, bridge_sha256: queryBridgeSha256, bridge_protocol: queryBridgeProtocol}};
+    for (const millforge of ['0.2.1', '0.2.2', '0.2.3', '0.2.4']) {
+      const read = () => validateCapture({...query, versions: {...query.versions, millforge}}, selected, request, sha);
+      if (millforge === '0.2.2' || millforge === '0.2.3') expect(read().versions.millforge).toBe(millforge);
+      else expect(read).toThrow('unsupported Python query record producer or family');
+    }
   });
 
   it('requires the pinned sidecar identity and exact inventory for saved context', async () => {
@@ -275,13 +292,13 @@ describe('Python R1 finite records', () => {
     expect(() => tightenLimits(p, {trace_bytes: 16384})).toThrow();
   });
 
-  it('accepts only 0.2.1 and 0.2.2 inline Python captures', async () => {
+  it('accepts only 0.2.1 through 0.2.3 inline Python captures', async () => {
     const {p, capture, request} = await records();
-    for (const millforge of ['0.2.1', '0.2.2']) {
+    for (const millforge of ['0.2.1', '0.2.2', '0.2.3']) {
       const candidate = {...capture, versions: {...capture.versions, millforge}};
       expect(validateCapture(candidate, p, request, sha)).toEqual(candidate);
     }
-    for (const millforge of ['0.2.0', '0.2.3']) {
+    for (const millforge of ['0.2.0', '0.2.4']) {
       const candidate = {...capture, versions: {...capture.versions, millforge}};
       expect(() => validateCapture(candidate, p, request, sha)).toThrow('unsupported Python capture version or platform');
     }

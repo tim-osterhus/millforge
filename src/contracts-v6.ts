@@ -8,7 +8,7 @@ import {
   type CaptureV5, type ProfileV4, type PythonCapture, validateCaptureV5, validateProfileV4,
   validateResultV5, validateTraceV5,
 } from './contracts-v5.js';
-import {millforgeVersion} from './versions.js';
+import {recordProducers} from './versions.js';
 
 export const contextBridgeProtocol = 'context-preload/v1';
 export const contextBridgeSha256 = '1e967b15303bc6474312446af45c0f1cecc7e74cc0c72b87d9079b742f24b1cc';
@@ -97,7 +97,8 @@ export function contextPrompt(task: string, context: RequestContext): string {
 
 export function validateCaptureV6(value: unknown, profile: ProfileV5, request: Request, profileDigest: string): CaptureV6 {
   const capture = object(value);
-  if (capture.schema !== 'millforge-capture/v6' || object(capture.versions).millforge !== millforgeVersion) {
+  if (capture.schema !== 'millforge-capture/v6' ||
+      !(recordProducers.pythonContext as readonly unknown[]).includes(object(capture.versions).millforge)) {
     refuse('unsupported Python context record producer or family', 'UNSUPPORTED_VERSION');
   }
   const context = exact(capture.request_context, ['delivery', 'items', 'inventory_sha256']);

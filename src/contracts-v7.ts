@@ -8,6 +8,7 @@ import {
   type CaptureV6, type ProfileV5, contextBridgeProtocol, contextBridgeSha256, contextCollectorSha256,
   validateCaptureV6, validateProfileV5, validateResultV6, validateTraceV6,
 } from './contracts-v6.js';
+import {recordProducers} from './versions.js';
 
 export const queryBridgeProtocol = 'context-query/v1';
 // This pin is replaced with the exact staged bridge digest before admission.
@@ -67,7 +68,8 @@ export function validateProfileV6(value: unknown): ProfileV6 {
 }
 export function validateCaptureV7(value: unknown, profile: ProfileV6, request: Request, profileDigest: string): CaptureV7 {
   const p = object(value);
-  if (p.schema !== 'millforge-capture/v7' || object(p.versions).millforge !== '0.2.2') {
+  if (p.schema !== 'millforge-capture/v7' ||
+      !(recordProducers.pythonQuery as readonly unknown[]).includes(object(p.versions).millforge)) {
     refuse('unsupported Python query record producer or family', 'UNSUPPORTED_VERSION');
   }
   const python = object(p.python);

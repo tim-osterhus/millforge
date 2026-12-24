@@ -6,7 +6,7 @@ import {
   validateResult, validateTrace,
 } from './contracts.js';
 import {type CaptureV3, type ProfileV2, validateCaptureV3, validateProfileV2} from './contracts-v2.js';
-import {millforgeVersion} from './versions.js';
+import {recordProducers} from './versions.js';
 
 export const pythonToolName = 'python_exec';
 export const pythonToolSchema = {
@@ -104,7 +104,7 @@ export function validateCaptureV5(value: unknown, profile: ProfileV4, request: R
   for (const key of pythonDigestFields) digest(python[key]);
   if (python.lock_sha256 !== pythonLockSha256) refuse('Python dependency lock mismatch');
   const versions = object(capture.versions);
-  if ((versions.millforge !== '0.2.1' && versions.millforge !== millforgeVersion) || versions.platform !== 'linux') {
+  if (!(recordProducers.python as readonly unknown[]).includes(versions.millforge) || versions.platform !== 'linux') {
     refuse('unsupported Python capture version or platform', 'UNSUPPORTED_VERSION');
   }
   const candidate = capture as unknown as CaptureV5;

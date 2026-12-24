@@ -1,4 +1,4 @@
-import {millforgeVersion,piVersion} from './versions.js';
+import {piVersion,recordProducers} from './versions.js';
 import {validateProfileV3,validateCaptureV4,validateTraceV4,validateResultV4,type ProfileV3,type CaptureV4} from './contracts-v4.js';
 export {type ProfileV3,type CaptureV4,type TraceV4,type ResultV4,codemodeConstants,codemodeLoader,codemodeOptions} from './contracts-v4.js';
 import {validateProfileV2,validateCaptureV3,validateObservationV3,validateUsageV3,validateModelEndV3,validateLimitsV2,type ProfileV2} from './contracts-v2.js';
@@ -201,14 +201,14 @@ export function validateCapture(value: unknown, profile: Profile, request: Reque
     if(compat.internal_resolution!=='unknown'||canonical(object(compat.authored_overrides))!==canonical(profile.model.compat))refuse('authored compatibility or unknown marker mismatch');
   }else validateCompatCapture(b.compat,profile);
   const options=exact(v2?b.requested_options:b.options,['temperature','top_p','thinking','max_retries']); if (options.temperature!==profile.sampling.temperature || options.top_p!==profile.sampling.top_p || options.thinking!=='off' || options.max_retries!==0) refuse(v2?'requested binding options mismatch':'effective binding options mismatch');
-  validateCaptureVersions(c.versions);
+  validateCaptureVersions(c.versions,v2?recordProducers.ordinary:recordProducers.legacy);
   const binaries=list(c.external_tools,2); const wanted=names.filter(n=>n==='find'||n==='grep').map(n=>n==='find'?'fd':'rg').sort(); const actual:string[]=[];
   for (const entry of binaries) { const e=exact(entry,['name','path','sha256','size','stat']);actual.push(choice(e.name,['fd','rg']));absolute(e.path);digest(e.sha256);integer(e.size);const st=exact(e.stat,['dev','ino','mode','mtime_ms']);integer(st.dev);integer(st.ino);integer(st.mode,0,0o177777);number(st.mtime_ms,0,Number.MAX_SAFE_INTEGER); }
   if (canonical(actual.sort())!==canonical(wanted)) refuse('external tool capture mismatch'); return c as unknown as Capture;
 }
-export function validateCaptureVersions(value: unknown): void {
+export function validateCaptureVersions(value: unknown, producers: readonly string[] = recordProducers.ordinary): void {
   const versions = exact(value, ['millforge', 'pi', 'node', 'platform']);
-  if ((versions.millforge !== '0.2.0' && versions.millforge !== '0.2.1' && versions.millforge !== millforgeVersion) || versions.pi !== piVersion) {
+  if (!producers.includes(String(versions.millforge)) || versions.pi !== piVersion) {
     refuse('unsupported captured version', 'UNSUPPORTED_VERSION');
   }
   text(versions.node, 128, 'Node version', false);
