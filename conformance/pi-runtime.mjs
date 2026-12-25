@@ -299,6 +299,8 @@ class Installation {
 }
 const inWorkspace = (run, name) => path.join(run.workspace, name);
 const lastMessage = request => JSON.stringify(request.body.messages.at(-1));
+/** Every string value in a message, without its field names. */
+const strings = value => typeof value === 'string' ? [value] : value && typeof value === 'object' ? Object.values(value).flatMap(strings) : [];
 const onPath = name => (process.env.PATH ?? '').split(path.delimiter).some(dir => dir && existsSync(path.join(dir, name)));
 async function until(check, what, ms = 15000) {
   for (const end = Date.now() + ms; Date.now() < end;) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 25)); }
@@ -311,7 +313,7 @@ async function repair(host, api) {
   const run = await host.run([{tool: ['write', {path: 'rejected'}]}, {tool: ['write', {path: 'corrected', content: 'once'}]}, DONE], {api, tools: ['write']});
   assert.deepEqual(run.ends.map(end => end.status), ['failed', 'completed']);
   assert.match(run.ends[0].text, /content/i);
-  assert.match(lastMessage(run.requests[1]), /content/i, 'the model did not receive the argument error');
+  assert.ok(strings(run.requests[1].body.messages.at(-1)).includes(run.ends[0].text), 'the model did not receive the argument error');
   assert.ok(!existsSync(inWorkspace(run, 'rejected')), 'a rejected write had an effect');
   assert.equal(readFileSync(inWorkspace(run, 'corrected'), 'utf8'), 'once');
   assert.equal(run.requests.length, 3);
