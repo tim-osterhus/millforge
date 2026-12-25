@@ -26,7 +26,7 @@ describe('lifecycle::preadmission and executable identity',()=>{
 });
 describe('lifecycle::cancel_aftermath and limits',()=>{
   it('preserves a completed finite run and starts a fresh invocation after HTTP cancellation',async()=>{
-    const f=await runtime([{kind:'delay',delayMs:2000}]);await new Promise<void>(resolve=>{const timer=setTimeout(resolve,500);f.peer.on('message',(m:unknown)=>{if((m as {type:string}).type==='request'){clearTimeout(timer);resolve();}});});f.child.kill('SIGINT');f.child.kill('SIGINT');expect(await f.done).not.toBe(0);await stopPeer(f.peer);
+    const f=await runtime([{kind:'delay',delayMs:2000}]);await new Promise<void>(resolve=>{const timer=setTimeout(resolve,10000);f.peer.on('message',(m:unknown)=>{if((m as {type:string}).type==='request'){clearTimeout(timer);resolve();}});});f.child.kill('SIGINT');f.child.kill('SIGINT');expect(await f.done).not.toBe(0);await stopPeer(f.peer);
     const result=await inspectRun(f.out);expect(['cancelled','failed']).toContain(result.result.status);expect(result.result.output).toBeNull();expect(result.result.closure.worker).toBe('closed');
     const fresh=await runtime([{kind:'normal',text:'fresh'}]);expect(await fresh.done,fresh.diagnostic()).toBe(0);expect((await inspectRun(fresh.out)).result.output).toBe('fresh');await stopPeer(fresh.peer);
   },20000);
