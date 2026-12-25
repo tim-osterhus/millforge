@@ -216,7 +216,7 @@ export function validateCapture(value: unknown, profile: Profile, request: Reque
 }
 export function validateCaptureVersions(value: unknown, producers: readonly string[] = recordProducers.ordinary): void {
   const versions = exact(value, ['millforge', 'pi', 'node', 'platform']);
-  if (!producers.includes(String(versions.millforge)) || versions.pi !== piVersion) {
+  if (typeof versions.millforge !== 'string' || !producers.includes(versions.millforge) || versions.pi !== piVersion) {
     refuse('unsupported captured version', 'UNSUPPORTED_VERSION');
   }
   text(versions.node, 128, 'Node version', false);

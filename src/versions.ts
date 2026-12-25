@@ -26,7 +26,7 @@ const ordinaryChecks = [
 ] as const;
 export const conformanceSuite = {
   id: 'millforge-pi-conformance/v1',
-  sha256: 'ffb3e00f8f40e175b8bc0d30460a1dbb58f478d94d400bf3422a9cd3ecdc507e',
+  sha256: 'e4f38ad778521ae278817367282318cb5938d1317c4edbd57c82925dbefa7848',
   checks: {
     generate: ordinaryChecks,
     agent: ordinaryChecks,

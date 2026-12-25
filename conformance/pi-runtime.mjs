@@ -18,7 +18,7 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync} from 'node:fs';
+import {existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync} from 'node:fs';
 import * as fs from 'node:fs/promises';
 import {createServer} from 'node:http';
 import {tmpdir} from 'node:os';
@@ -73,8 +73,8 @@ function archiveFiles(data) {
   return found;
 }
 
-/** Compare one installed package with the archive its lock entry names. */
-function matchArchive(project, name, data) {
+/** Compare the files of one installed package with the archive its lock entry names. */
+function matchArchive(project, name, installed, data) {
   const dir = path.join(project, name), expected = archiveFiles(data);
   // npm installs a packaged .gitignore as .npmignore.
   for (const file of [...expected.keys()].filter(item => /(^|\/)\.gitignore$/.test(item))) {
@@ -82,9 +82,27 @@ function matchArchive(project, name, data) {
     expected.delete(file);
     if (!expected.has(renamed)) expected.set(renamed, digest);
   }
-  const installed = walk(dir).filter(file => !/(^|\/)node_modules\//.test(file));
   assert.deepEqual(installed, [...expected.keys()].sort(byName), `${name} has other files than its archive`);
   for (const [file, digest] of expected) assert.equal(sha256(readFileSync(path.join(dir, file))), digest, `${name}/${file} differs from its archive`);
+}
+
+/** Assign every installed file to the innermost locked package that holds it. Refuse files that belong to none. */
+function ownedFiles(project, names) {
+  const owned = new Map(names.map(name => [name, []]));
+  for (const rel of walk(path.join(project, 'node_modules'))) {
+    const file = 'node_modules/' + rel;
+    if (file === 'node_modules/.package-lock.json') continue;
+    if (/(^|\/)node_modules\/\.bin\/[^/]+$/.test(file)) {
+      const target = path.relative(path.join(project, 'node_modules'), realpathSync(path.join(project, file)));
+      assert.ok(lstatSync(path.join(project, file)).isSymbolicLink() && !target.startsWith('..'), `${file} is not a link into this project`);
+      continue;
+    }
+    let owner = path.posix.dirname(file);
+    while (owner !== '.' && !owned.has(owner)) owner = path.posix.dirname(owner);
+    assert.ok(owner !== '.', `${file} does not belong to a locked package`);
+    owned.get(owner).push(file.slice(owner.length + 1));
+  }
+  return owned;
 }
 
 /** Read an archive from npm's content store by its locked SHA-512. */
@@ -104,20 +122,16 @@ async function identify(project, artifact, cache) {
   const base = path.join(project, BASE);
   assert.equal(realpathSync(base), base, 'Millforge must be installed as a real directory in this project');
   assert.equal(lock[BASE]?.integrity, sha512(archive), 'the lock does not name this Millforge archive');
-  matchArchive(project, BASE, archive);
+  const owned = ownedFiles(project, Object.keys(hidden));
+  matchArchive(project, BASE, owned.get(BASE), archive);
 
   for (const [name, entry] of Object.entries(hidden)) {
     assert.ok(lock[name], `${name} is installed but not locked`);
     for (const key of ['version', 'integrity', 'resolved']) assert.equal(entry[key], lock[name][key], `${name} ${key} differs from the lock`);
     assert.ok(entry.integrity?.startsWith('sha512-'), `${name} has no SHA-512 integrity`);
     assert.equal(json(path.join(project, name, 'package.json')).version, entry.version, `${name} version differs from the lock`);
-    if (cache !== undefined && name !== BASE) matchArchive(project, name, cachedArchive(cache, name, entry.integrity));
+    if (cache !== undefined && name !== BASE) matchArchive(project, name, owned.get(name), cachedArchive(cache, name, entry.integrity));
   }
-  // Every installed package directory must be one that npm recorded.
-  const recorded = new Set(Object.keys(hidden));
-  const packages = readdirSync(path.join(project, 'node_modules')).filter(name => !name.startsWith('.'))
-    .flatMap(name => name.startsWith('@') ? readdirSync(path.join(project, 'node_modules', name)).map(child => `${name}/${child}`) : [name]);
-  for (const name of packages) assert.ok(recorded.has('node_modules/' + name), `${name} is not recorded by npm`);
 
   const {packageDigest} = await import(pathToFileURL(path.join(base, 'dist/node/src/runtime-admission.js')));
   const pi = Object.keys(hidden).filter(name => name.includes('@earendil-works/')).sort(byName).map(name => {
@@ -187,7 +201,8 @@ function anthropic(response, step, index, model) {
   const send = (type, data) => response.write(`event: ${type}\ndata: ${JSON.stringify({type, ...data})}\n\n`);
   send('message_start', {message: {id: `message-${index}`, type: 'message', role: 'assistant', model, content: [], stop_reason: null, usage: {input_tokens: 5, output_tokens: 0}}});
   send('content_block_start', {index: 0, content_block: step.tool ? {type: 'tool_use', id: `call-${index}`, name: step.tool[0], input: {}} : {type: 'text', text: ''}});
-  send('content_block_delta', {index: 0, delta: step.tool ? {type: 'input_json_delta', partial_json: JSON.stringify(step.tool[1])} : {type: 'text_delta', text: step.text}});
+  send('content_block_delta', {index: 0, delta: step.tool ? {type: 'input_json_delta', partial_json: JSON.stringify(step.tool[1])} : {type: 'text_delta', text: step.text ?? step.hold}});
+  if (step.hold) return;
   send('content_block_stop', {index: 0});
   send('message_delta', {delta: {stop_reason: step.tool ? 'tool_use' : 'end_turn', stop_sequence: null}, usage: {output_tokens: 3}});
   send('message_stop', {});
@@ -259,13 +274,13 @@ class Installation {
     return {workspace, run: path.join(dir, 'run'), args: ['run', '--profile', profileDir, '--request', path.join(dir, 'request.json'), '--output-dir', path.join(dir, 'run')]};
   }
   /** Read the saved run without a trial or credential and compare it with what was observed. */
-  async inspect(prepared, requests) {
+  async inspect(prepared, {origin, requests}) {
     const saved = await this.command('unused', ['inspect', '--run', prepared.run]);
     const trace = readFileSync(path.join(prepared.run, 'trace.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
     const {result, capture} = {result: saved.result, capture: json(path.join(prepared.run, 'capture.json'))};
     assert.equal(trace.filter(item => item.kind === 'http_attempt').length, requests.length, 'recorded and physical request counts differ');
     assert.equal(result.counts.model_requests, trace.filter(item => item.kind === 'model_start').length);
-    assert.deepEqual([capture.versions.pi, capture.runtime.pi.version, capture.runtime.state], [this.pi, this.pi, 'trial']);
+    assert.deepEqual([capture.versions.pi, capture.runtime.pi.version, capture.runtime.state, capture.runtime.trial_origin], [this.pi, this.pi, 'trial', origin]);
     assert.ok(!JSON.stringify([saved, trace]).includes(SECRET), 'a saved record contains the credential');
     return {result, capture, trace, ends: trace.filter(item => item.kind === 'tool_end').map(item => item.payload)};
   }
@@ -275,7 +290,7 @@ class Installation {
       const prepared = await this.prepare(peer.origin, profile(peer.origin, options));
       const result = await this.start(peer.origin, prepared.args).done;
       assert.equal(result.code, code, `run exited ${result.code}: ${result.stderr.slice(0, 400)}`);
-      const saved = await this.inspect(prepared, peer.requests);
+      const saved = await this.inspect(prepared, peer);
       assert.deepEqual(JSON.parse(result.stdout), saved.result);
       return {...prepared, ...saved, requests: peer.requests};
     });
@@ -392,7 +407,7 @@ const checks = {
         child.kill('SIGINT');
         const ended = await done;
         assert.equal(ended.code, 130, ended.stderr.slice(0, 400));
-        const {result} = await host.inspect(prepared, peer.requests);
+        const {result} = await host.inspect(prepared, peer);
         assert.deepEqual([result.status, result.closure.worker, result.closure.tools, result.closure.writers], ['cancelled', 'closed', 'closed', 'closed']);
         assert.equal(peer.requests.length, 1);
         if (kind === 'stream') await until(() => peer.disconnected() === 1, 'the peer connection to close');
@@ -414,69 +429,88 @@ const checks = {
     assert.equal(run.requests.length, 1, 'an uncounted fallback request was sent');
   },
   async 'catalog.binding'(host) {
-    const data = path.join(host.project, PI, 'pi-ai/dist/providers/data');
-    const usable = readdirSync(data).filter(name => /^[a-z0-9-]+\.json$/.test(name)).sort(byName).flatMap(name =>
-      Object.values(json(path.join(data, name))['openai-completions'] ?? {}))
-      .find(item => item.type === 'chat' && /^https:\/\/[^{}]+$/.test(item.baseUrl) && item.contextWindow >= 32768 && item.maxTokens >= 1024);
-    if (!usable) throw new Unavailable('no catalog model uses chat completions');
-    await withPeer([DONE], 'openai-completions', async peer => {
-      const source = profile(peer.origin, {mode: 'generate'}), root = path.join(host.root, 'catalog');
-      Object.assign(source, {schema: 'millforge-profile/v2', runtime: {pi_version: '1.4.0', binding_version: 2}});
-      source.model = {...source.model, provider: usable.provider, id: usable.id, base_url: usable.baseUrl, compat: {}, metadata: {source: 'pinned-catalog', overrides: {}}};
-      await fs.mkdir(path.join(root, 'v2'), {recursive: true});
-      await fs.writeFile(path.join(root, 'v2/profile.json'), JSON.stringify(source));
-      await host.command(peer.origin, ['profile', 'convert', path.join(root, 'v2'), path.join(root, 'v7'), '--id', 'catalog']);
-      const portable = json(path.join(root, 'v7/profile.json'));
-      const prepared = await host.prepare(peer.origin, portable, path.join(root, 'v7'));
-      const ran = await host.start(peer.origin, prepared.args).done;
-      assert.equal(ran.code, 0, ran.stderr.slice(0, 400));
-      const {capture, trace} = await host.inspect(prepared, peer.requests), url = usable.baseUrl.replace(/\/$/, '') + '/chat/completions';
-      assert.deepEqual(capture.runtime.catalog, portable.model.metadata.snapshot);
-      assert.equal(trace.find(item => item.kind === 'http_attempt').payload.url, url);
-      assert.equal(peer.requests[0].path, new URL(url).pathname);
-      assert.equal(peer.requests[0].body.model, usable.id);
+    const used = [];
+    for (const api of ['openai-completions', 'anthropic-messages']) {
+      await withPeer([DONE], api, async peer => {
+        const {model, dir, document} = await catalogProfile(host, peer, api, 'generate');
+        const prepared = await host.prepare(peer.origin, document, dir);
+        const ran = await host.start(peer.origin, prepared.args).done;
+        assert.equal(ran.code, 0, ran.stderr.slice(0, 400));
+        const {capture, trace} = await host.inspect(prepared, peer), route = api === 'anthropic-messages' ? '/v1/messages' : '/chat/completions';
+        const recorded = new URL(trace.find(item => item.kind === 'http_attempt').payload.url);
+        assert.deepEqual(capture.runtime.catalog, document.model.metadata.snapshot);
+        // The record names the catalog's endpoint. Only the trial peer received the request.
+        assert.equal(recorded.origin + recorded.pathname, model.baseUrl.replace(/\/$/, '') + route);
+        assert.equal(peer.requests[0].path, recorded.pathname + recorded.search);
+        assert.equal(peer.requests[0].body.model, model.id);
 
-      portable.model.metadata.snapshot.model_sha256 = sha256('another catalog entry');
-      const drifted = await host.prepare(peer.origin, portable);
-      assert.equal((await host.command(peer.origin, drifted.args, 2)).code, 'CATALOG_DRIFT');
-      assert.equal(peer.requests.length, 1);
-      assert.ok(!existsSync(drifted.run));
-    });
-    return `${usable.provider}/${usable.id}`;
+        document.model.metadata.snapshot.model_sha256 = sha256('another catalog entry');
+        const drifted = await host.prepare(peer.origin, document);
+        assert.equal((await host.command(peer.origin, drifted.args, 2)).code, 'CATALOG_DRIFT');
+        assert.equal(peer.requests.length, 1);
+        assert.ok(!existsSync(drifted.run));
+        used.push(`${model.provider}/${model.id}`);
+      });
+    }
+    return used.join(', ');
   },
   async 'tui.session'(host) {
-    const script = ['/usr/bin/script', '/bin/script'].find(file => existsSync(file));
-    if (!script) throw new Unavailable('the script command is not installed');
-    await withPeer([{text: 'FIRST_REPLY'}, {hold: 'HELD_REPLY'}], 'openai-completions', async peer => {
-      const prepared = await host.prepare(peer.origin, profile(peer.origin, {tools: ['read']})), quote = value => `'${value.replaceAll("'", "'\\''")}'`;
-      const note = name => quote(path.join(prepared.workspace, name));
-      const command = `cd ${quote(prepared.workspace)}; stty rows 32 cols 100; stty -g > ${note('before')}; ` +
-        `${quote(process.execPath)} ${quote(host.cli)} tui --profile ${quote(prepared.args[2])}; echo $? > ${note('exit')}; stty -g > ${note('after')}`;
-      const args = process.platform === 'darwin' ? ['-q', '/dev/null', '/bin/sh', '-c', command] : ['-qefc', command, '/dev/null'];
-      const child = spawn(script, args, {cwd: host.root, env: host.env(peer.origin), stdio: ['pipe', 'pipe', 'pipe']});
-      let screen = '';
-      child.stdout.on('data', data => { screen += data; });
-      const done = new Promise(resolve => child.once('close', resolve));
-      try {
-        await until(() => screen.includes('in-memory session'), 'the TUI to start');
-        child.stdin.write('hello\r');
-        await until(() => screen.includes('FIRST_REPLY'), 'the first reply');
-        child.stdin.write('again\r');
-        await until(() => screen.includes('HELD_REPLY'), 'the held reply');
-        child.stdin.write('\x1b');
-        await until(() => peer.disconnected() === 1, 'Escape to stop the request');
-        child.stdin.write('/quit\r');
-        await until(() => existsSync(inWorkspace(prepared, 'after')), 'the TUI to exit');
-        await done;
-      } catch (error) { throw new Error(`${error.message}: ${screen.replace(/[^\x20-\x7e]+/g, ' ').slice(-400)}`); }
-      finally { child.kill('SIGKILL'); }
-      const read = name => readFileSync(inWorkspace(prepared, name), 'utf8');
-      assert.equal(read('exit').trim(), '0');
-      assert.equal(read('after'), read('before'), 'terminal settings were not restored');
-      assert.equal(peer.requests.length, 2);
-    });
+    for (const api of ['openai-completions', 'anthropic-messages']) for (const source of ['operator', 'catalog']) {
+      await withPeer([{text: 'FIRST_REPLY'}, {hold: 'HELD_REPLY'}], api, async peer => {
+        const {dir, document} = source === 'catalog' ? await catalogProfile(host, peer, api, 'agent') : {document: profile(peer.origin, {api, tools: ['read']})};
+        await terminalSession(host, peer, await host.prepare(peer.origin, document, dir));
+      });
+    }
   },
 };
+
+/** Convert a v2 profile that uses a model from the installed catalog. */
+async function catalogProfile(host, peer, api, mode) {
+  const data = path.join(host.project, PI, 'pi-ai/dist/providers/data');
+  const model = readdirSync(data).filter(name => /^[a-z0-9-]+\.json$/.test(name)).sort(byName).flatMap(name =>
+    Object.values(json(path.join(data, name))[api] ?? {}))
+    .find(item => item.type === 'chat' && /^https:\/\/[^{}]+$/.test(item.baseUrl) && item.contextWindow >= 32768 && item.maxTokens >= 1024);
+  if (!model) throw new Unavailable(`no catalog model uses ${api}`);
+  const source = profile(peer.origin, {api, mode, tools: mode === 'agent' ? ['read'] : []}), root = path.join(host.root, `catalog-${++host.count}`);
+  Object.assign(source, {schema: 'millforge-profile/v2', runtime: {pi_version: '1.4.0', binding_version: 2}});
+  source.model = {...source.model, provider: model.provider, id: model.id, base_url: model.baseUrl, compat: {}, metadata: {source: 'pinned-catalog', overrides: {}}};
+  await fs.mkdir(path.join(root, 'v2'), {recursive: true});
+  await fs.writeFile(path.join(root, 'v2/profile.json'), JSON.stringify(source));
+  const dir = path.join(root, 'v7');
+  await host.command(peer.origin, ['profile', 'convert', path.join(root, 'v2'), dir, '--id', 'catalog']);
+  return {model, dir, document: json(path.join(dir, 'profile.json'))};
+}
+
+/** Drive the TUI in a real terminal: a reply, an interrupted reply, exit and restored settings. */
+async function terminalSession(host, peer, prepared) {
+  const script = ['/usr/bin/script', '/bin/script'].find(file => existsSync(file));
+  if (!script) throw new Unavailable('the script command is not installed');
+  const quote = value => `'${value.replaceAll("'", "'\\''")}'`, note = name => quote(path.join(prepared.workspace, name));
+  const command = `cd ${quote(prepared.workspace)}; stty rows 32 cols 100; stty -g > ${note('before')}; ` +
+    `${quote(process.execPath)} ${quote(host.cli)} tui --profile ${quote(prepared.args[2])}; echo $? > ${note('exit')}; stty -g > ${note('after')}`;
+  const args = process.platform === 'darwin' ? ['-q', '/dev/null', '/bin/sh', '-c', command] : ['-qefc', command, '/dev/null'];
+  const child = spawn(script, args, {cwd: host.root, env: host.env(peer.origin), stdio: ['pipe', 'pipe', 'pipe']});
+  let screen = '';
+  child.stdout.on('data', data => { screen += data; });
+  const done = new Promise(resolve => child.once('close', resolve));
+  try {
+    await until(() => screen.includes('in-memory session'), 'the TUI to start');
+    child.stdin.write('hello\r');
+    await until(() => screen.includes('FIRST_REPLY'), 'the first reply');
+    child.stdin.write('again\r');
+    await until(() => screen.includes('HELD_REPLY'), 'the held reply');
+    child.stdin.write('\x1b');
+    await until(() => peer.disconnected() === 1, 'Escape to stop the request');
+    child.stdin.write('/quit\r');
+    await until(() => existsSync(inWorkspace(prepared, 'after')), 'the TUI to exit');
+    await done;
+  } catch (error) { throw new Error(`${error.message}: ${screen.replace(/[^\x20-\x7e]+/g, ' ').slice(-400)}`); }
+  finally { child.kill('SIGKILL'); }
+  const read = name => readFileSync(inWorkspace(prepared, name), 'utf8');
+  assert.equal(read('exit').trim(), '0');
+  assert.equal(read('after'), read('before'), 'terminal settings were not restored');
+  assert.equal(peer.requests.length, 2);
+}
 
 async function exercise(project, wanted) {
   const root = realpathSync(await fs.mkdtemp(path.join(tmpdir(), 'millforge-conformance-'))), results = [];
@@ -516,7 +550,9 @@ function reviewed(project, name, digest) {
 }
 function save(project, name, value) {
   const file = path.join(project, 'millforge-runtime', name), data = JSON.stringify(value, null, 2) + '\n';
-  writeFileSync(file, data, {flag: 'wx', mode: 0o600});
+  // Replace an earlier record in one step. A new report makes an older selection invalid.
+  writeFileSync(file + '.new', data, {mode: 0o600});
+  renameSync(file + '.new', file);
   console.log(JSON.stringify({file, sha256: sha256(data)}));
 }
 function sameInstallation(recipe, facts) {

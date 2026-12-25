@@ -6,7 +6,7 @@ import {fork} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 import {createInterface} from 'node:readline/promises';
 import type {AuthInteraction,Credential,CredentialStore,OAuthCredential,Provider,AuthResult} from '@earendil-works/pi-ai';
-import {type Obj,MillforgeError,bytes,canonical,exact,parseJson,refuse} from './contracts.js';
+import {type Obj,MillforgeError,bytes,canonical,exact,parseJson,refuse,runtimeCodes} from './contracts.js';
 import {publicError,regularFile,writeExclusive} from './profile.js';
 import {admitRuntime,defaultOnly,recheckRuntime,type RuntimeAdmission} from './runtime-admission.js';
 
@@ -158,6 +158,6 @@ if(process.env.MILLFORGE_AUTH_WORKER==='1'&&process.argv[1]&&import.meta.url===p
   const cancel=():void=>{cancelled=true;promptAbort.abort();};process.on('SIGINT',cancel);process.on('SIGTERM',cancel);
   process.on('message',(input:AuthExecution&{runtime:RuntimeAdmission}|{cancel:true})=>{if('cancel'in input){cancel();return;}if(running)return;running=true;
     const interaction:AuthInteraction={notify:event=>{if(event.type==='auth_url')process.stderr.write(event.url+'\n'+(event.instructions??'')+'\n');else if(event.type==='info'||event.type==='progress')process.stderr.write(event.message+'\n');},prompt:async prompt=>{const rl=createInterface({input:process.stdin,output:process.stderr,terminal:process.stdin.isTTY});try{return await rl.question(prompt.message+' ',{signal:AbortSignal.any([promptAbort.signal,...(prompt.signal?[prompt.signal]:[])])});}finally{rl.close();}}};
-    void (async()=>{recheckRuntime(input.runtime);return executeAuth(input,interaction,()=>cancelled);})().then(receipt=>{process.stdout.write(JSON.stringify(receipt)+'\n');process.exitCode=receipt.status==='completed'?0:receipt.status==='cancelled'?130:2;process.disconnect?.();},()=>{process.stderr.write(JSON.stringify({code:'AUTH_UNAVAILABLE',message:'owned OAuth command failed'})+'\n');process.exitCode=2;process.disconnect?.();});
+    void (async()=>{recheckRuntime(input.runtime);return executeAuth(input,interaction,()=>cancelled);})().then(receipt=>{process.stdout.write(JSON.stringify(receipt)+'\n');process.exitCode=receipt.status==='completed'?0:receipt.status==='cancelled'?130:2;process.disconnect?.();},(error:unknown)=>{const drift=error instanceof MillforgeError&&(runtimeCodes as readonly string[]).includes(error.code);process.stderr.write(JSON.stringify(drift?{code:error.code,message:error.message}:{code:'AUTH_UNAVAILABLE',message:'owned OAuth command failed'})+'\n');process.exitCode=2;process.disconnect?.();});
   });process.send?.({ready:true});
 }

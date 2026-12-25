@@ -4,7 +4,11 @@ import {
   sourcePin, text, uniqueStrings, validateResult, validateTrace,
 } from './contracts.js';
 import {type CaptureV3, type ProfileV2, validateCaptureV3, validateProfileV2} from './contracts-v2.js';
-import {piVersion, recordProducers} from './versions.js';
+import {conformanceSuite, defaultPi, piVersion, recordProducers} from './versions.js';
+
+export const trialOrigin = /^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/;
+/** Another Pi version can be used only for capabilities that have offline checks. */
+export const hasChecks = (name: string): boolean => Object.hasOwn(conformanceSuite.checks, name);
 
 /** Everything a portable profile can ask an SDK for. A new name needs a new Millforge release. */
 export const runtimeCapabilities = [
@@ -30,6 +34,8 @@ export type RuntimeEvidence = {
     recipe_sha256: string; conformance_sha256: string; selection_sha256: string; lock_sha256: string; tree_sha256: string;
   };
   catalog: CatalogBinding | null;
+  /** Loopback peer that received every model request of a trial, whatever URL the profile selected. */
+  trial_origin: string | null;
 };
 export interface CaptureV8 extends Omit<CaptureV3, 'schema'> {
   schema: 'millforge-capture/v8';
@@ -91,7 +97,7 @@ export function validateProfileV7(value: unknown): ProfileV7 {
 }
 
 export function validateRuntimeEvidence(value: unknown, profile: ProfileV7): RuntimeEvidence {
-  const runtime = exact(value, ['state', 'millforge_sha256', 'pi', 'capabilities', 'approval', 'catalog']);
+  const runtime = exact(value, ['state', 'millforge_sha256', 'pi', 'capabilities', 'approval', 'catalog', 'trial_origin']);
   const state = choice(runtime.state, ['default', 'approved', 'trial']);
   digest(runtime.millforge_sha256);
   const pi = exact(runtime.pi, ['version', 'source_commit', 'packages']);
@@ -110,7 +116,14 @@ export function validateRuntimeEvidence(value: unknown, profile: ProfileV7): Run
   if (!previous) refuse('measured Pi packages required');
   const capabilities = uniqueStrings(runtime.capabilities, 32, item => text(item, 64, 'capability', false));
   if (profile.runtime.requires.some(name => !capabilities.includes(name))) refuse('captured runtime lacks a required capability');
-  if (state === 'default' && (version !== piVersion || pi.source_commit !== sourcePin)) refuse('default runtime identity mismatch');
+  const released = Object.entries(defaultPi).map(([name, sha256]) => ({name, version: piVersion, sha256}));
+  const isDefault = version === piVersion && pi.source_commit === sourcePin && canonical(pi.packages!) === canonical(released);
+  // Version 1.4.0 always means the released files. Only a trial can run on either kind of installation.
+  if (isDefault ? state === 'approved' : state === 'default' || version === piVersion) refuse('runtime state and Pi identity mismatch');
+  if (state !== 'default' && !capabilities.every(hasChecks)) refuse('captured runtime claims a capability without offline checks');
+  if (state === 'trial' ? typeof runtime.trial_origin !== 'string' || !trialOrigin.test(runtime.trial_origin) : runtime.trial_origin !== null) {
+    refuse('trial origin and runtime state mismatch');
+  }
   if ((state === 'approved') !== (runtime.approval !== null)) refuse('runtime approval and state mismatch');
   if (runtime.approval !== null) {
     const approval = exact(runtime.approval,

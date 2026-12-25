@@ -63,7 +63,8 @@ the result. Your default installation stays as it is.
    Compare it with the Pi release you meant to install, then save it as
    `millforge-runtime/recipe.json` in the project.
 4. Run the checks with the SHA-256 of the recipe you reviewed. They use a scripted
-   loopback peer and a synthetic key:
+   loopback peer and a synthetic key. They need `rg` on `PATH`, and `tui` also
+   needs the `script` command:
 
    ```sh
    node pi-runtime.mjs check --project /absolute/project --artifact ARCHIVE --cache NPM_CACHE \
@@ -90,14 +91,23 @@ default installation.
 
 Another Pi version runs only [portable profiles](#profile-v7-portable-profiles).
 Every launch checks the approval, the package graph and the metadata of every
-installed file before it loads Pi. Copying or restoring the project changes that
-metadata, so check and select it again afterwards.
+installed file, and compares the Pi files and the lock with the recipe, before it
+loads Pi. Copying or restoring the project changes the metadata. If the contents
+are the same, run `select` again. After any other change, including a new Node
+version, start again with `facts`.
 
 | Code | Meaning | What to do |
 | --- | --- | --- |
-| `RUNTIME_UNAPPROVED` | An approval file is missing, invalid or does not cover a required check. | Check and select this installation, or use the default. |
-| `RUNTIME_DRIFT` | Files, versions or the environment differ from what was approved. | Check and select again. For the default, reinstall Millforge. |
+| `RUNTIME_UNAPPROVED` | An approval file is missing, invalid or does not cover a required check. | Follow the steps above, or use the default. |
+| `RUNTIME_DRIFT` | Files, versions or the environment differ from what was approved. | See the paragraph above. For the default, reinstall Millforge. |
 | `CATALOG_DRIFT` | The installed model catalog differs from the profile's snapshot. | Review the change with `profile recatalog`. |
+
+`auth` and `optimize` commands also refuse when the default Pi files have changed.
+`inspect` does not need Pi and always works.
+
+`MILLFORGE_RUNTIME_TRIAL` is for the checker. It sends every model request to a
+loopback peer and accepts no real credentials. Runs made with it are recorded as
+`trial` and do not count as approval.
 
 The approval protects against accidental changes. A user who can write to the
 project can also replace its approval files.

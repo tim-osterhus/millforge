@@ -122,8 +122,8 @@ const alternate = {version: '9.8.7', source_commit: 'c'.repeat(40)};
 const approval = {recipe_sha256: sha, conformance_sha256: sha, selection_sha256: sha, lock_sha256: sha, tree_sha256: sha};
 function evidence(state: 'default' | 'approved'): RuntimeEvidence {
   const pi = state === 'default' ? {version: '1.4.0', source_commit: sourcePin} : alternate;
-  return {state, millforge_sha256: sha, capabilities: ['agent', 'openai-completions'], approval: state === 'default' ? null : approval, catalog: null,
-    pi: {...pi, packages: Object.keys(defaultPi).sort().map(name => ({name, version: pi.version, sha256: sha}))}};
+  return {state, millforge_sha256: sha, capabilities: ['agent', 'openai-completions'], approval: state === 'default' ? null : approval, catalog: null, trial_origin: null,
+    pi: {...pi, packages: Object.entries(defaultPi).map(([name, digest]) => ({name, version: pi.version, sha256: state === 'default' ? digest : sha}))}};
 }
 function records(state: 'default' | 'approved' = 'approved', runtimeBlock: Obj = {}) {
   const profile = validateProfile(portable(runtimeBlock)) as ProfileV7, runtime = evidence(state);
@@ -157,10 +157,14 @@ describe('v8 records', () => {
     ['no packages', value => { value.runtime.pi.packages = []; }],
     ['an approved state without approval', value => { value.runtime.approval = null; }],
     ['a default state on an alternate', value => { value.runtime.state = 'default'; value.runtime.approval = null; }],
-    ['a trial with approval', value => { value.runtime.state = 'trial'; }],
+    ['a trial with approval', value => { value.runtime.state = 'trial'; value.runtime.trial_origin = 'http://127.0.0.1:1'; }],
+    ['a trial without its peer', value => { value.runtime.state = 'trial'; value.runtime.approval = null; }],
+    ['a trial peer outside a trial', value => { value.runtime.trial_origin = 'http://127.0.0.1:1'; }],
+    ['a capability without checks', value => { value.runtime.capabilities = ['agent', 'oauth', 'openai-completions']; }],
     ['a missing capability', value => { value.runtime.capabilities = ['agent']; }],
     ['a catalog the profile did not bind', value => { value.runtime.catalog = {catalog_sha256: sha, model_sha256: sha}; }],
     ['an older producer', value => { value.versions.millforge = '0.2.2'; }],
+    ['a producer list', value => { (value.versions as unknown as Obj).millforge = ['0.2.3']; }],
     ['an unknown producer', value => { value.versions.millforge = '0.2.4'; }],
     ['a crossed family', value => { (value as unknown as Obj).schema = 'millforge-capture/v3'; }],
   ])('refuse %s', (_name, change) => {
@@ -168,6 +172,17 @@ describe('v8 records', () => {
     expect(validateCapture(structuredClone(capture), profile, request, sha)).toEqual(capture);
     change(capture);
     expect(() => validateCapture(capture, profile, request, sha)).toThrow();
+  });
+
+  it.each<[string, (value: CaptureV8) => void]>([
+    ['changed files', value => { value.runtime.pi.packages[0]!.sha256 = sha; }],
+    ['a missing package', value => { value.runtime.pi.packages.pop(); }],
+    ['an invented package', value => { value.runtime.pi.packages.push({name: '@earendil-works/zzz', version: '1.4.0', sha256: sha}); }],
+    ['an approval', value => { value.runtime.state = 'approved'; value.runtime.approval = approval; }],
+  ])('refuse the default Pi version with %s', (_name, change) => {
+    const {profile, request, capture} = records('default');
+    change(capture);
+    expect(() => validateCapture(capture, profile, request, sha)).toThrow('runtime state and Pi identity');
   });
 
   it('refuse a runtime that differs from the profile pin', () => {

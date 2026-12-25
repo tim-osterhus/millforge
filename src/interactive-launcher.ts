@@ -87,7 +87,7 @@ export async function launchInteractive(
     for (const signal of signals) process.on(signal, forward);
     try {
       const input: InteractiveInput = {root, loaded, ...(credential === undefined ? {} : {credential}),
-        ...(runtime.trial_origin ? {trialOrigin: runtime.trial_origin} : {})};
+        ...(runtime.evidence.trial_origin ? {trialOrigin: runtime.evidence.trial_origin} : {})};
       const exit = await new Promise<{code: number | null; signal: NodeJS.Signals | null}>((resolve, reject) => {
         let failure: Error | undefined;
         child.on('error', error => { failure = error; });

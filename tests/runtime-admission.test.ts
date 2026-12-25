@@ -89,7 +89,7 @@ async function approve(root: string, change: Approval = {}): Promise<void> {
   const capabilities = ['agent', 'openai-completions', 'pinned-catalog', 'tui'];
   const recipe_sha256 = await save('recipe', {schema: 'millforge-runtime-recipe/v1',
     millforge: {version: millforgeVersion, artifact_sha256: zero, files_sha256: files}, pi: {version, source_commit: source, packages},
-    project: {manifest_sha256: zero, lock_sha256: zero, tree_sha256: zero}, environment, capabilities, suite});
+    project: {manifest_sha256: sha('{}'), lock_sha256: sha('{}'), tree_sha256: zero}, environment, capabilities, suite});
   const passed = [...new Set(capabilities.flatMap(name => conformanceSuite.checks[name as keyof typeof conformanceSuite.checks]))];
   const conformance_sha256 = await save('conformance', {schema: 'millforge-runtime-conformance/v1', recipe_sha256, suite,
     started_at: '2026-01-01T00:00:00.000Z', ended_at: '2026-01-01T00:01:00.000Z', observed: {pi_version: version, ...environment},
@@ -149,6 +149,8 @@ describe('an alternate installation', () => {
     ['another platform', {recipe: value => { (value.environment as Obj).platform = 'plan9'; }}],
     ['other Millforge files', {recipe: value => { (value.millforge as Obj).files_sha256 = 'e'.repeat(64); }}],
     ['another package set', {recipe: value => { ((value.pi as Obj).packages as Obj[]).pop(); }}],
+    ['other Pi files', {recipe: value => { ((value.pi as Obj).packages as Obj[])[0]!.sha256 = 'e'.repeat(64); }}],
+    ['another lock', {recipe: value => { (value.project as Obj).lock_sha256 = 'e'.repeat(64); }}],
   ])('refuses an approval for %s', async (_name, change) => {
     const root = await project();
     await approve(root, change);
@@ -172,6 +174,13 @@ describe('an alternate installation', () => {
     await rm(path.join(root, 'node_modules/extra'), {recursive: true});
     await writeFile(path.join(root, 'package-lock.json'), '{"changed":true}');
     expect(admit(root)).toMatchObject({code: 'RUNTIME_DRIFT', message: expect.stringContaining('package-lock.json changed')});
+  });
+
+  it('needs no optional Pi package that npm left out', async () => {
+    const root = await project();
+    await sdkPackage(root, 'pi-telemetry', [], undefined, {optionalDependencies: {[scope + 'pi-other-platform']: version}});
+    await approve(root);
+    expect(admit(root)).toHaveProperty('admitted');
   });
 
   it('refuses a split, mixed, incomplete, renamed or outside package graph', async () => {
@@ -225,12 +234,23 @@ describe('a runtime trial', () => {
     expect(admit(root, portable, {MILLFORGE_RUNTIME_TRIAL})).toMatchObject({code: 'RUNTIME_UNAPPROVED'});
     await approve(root);
     await rm(path.join(root, 'millforge-runtime/selection.json'));
-    expect(admit(root, portable, {MILLFORGE_RUNTIME_TRIAL})).toMatchObject({admitted: {trial_origin: MILLFORGE_RUNTIME_TRIAL, evidence: {state: 'trial', approval: null}}});
+    expect(admit(root, portable, {MILLFORGE_RUNTIME_TRIAL})).toMatchObject({admitted: {evidence: {state: 'trial', approval: null, trial_origin: MILLFORGE_RUNTIME_TRIAL}}});
     expect(admit(root, {...portable, credential_env: 'OPENAI_API_KEY'}, {MILLFORGE_RUNTIME_TRIAL})).toMatchObject({code: 'AUTH_UNAVAILABLE'});
+    const synthetic = {...portable, credential_env: 'MILLFORGE_CONFORMANCE_KEY'};
+    expect(admit(root, synthetic, {MILLFORGE_RUNTIME_TRIAL, MILLFORGE_CONFORMANCE_KEY: 'a real key'})).toMatchObject({code: 'AUTH_UNAVAILABLE'});
+    expect(admit(root, synthetic, {MILLFORGE_RUNTIME_TRIAL, MILLFORGE_CONFORMANCE_KEY: 'synthetic-conformance-key'})).toHaveProperty('admitted');
     expect(admit(root, {...portable, portable: false}, {MILLFORGE_RUNTIME_TRIAL})).toMatchObject({code: 'UNSUPPORTED_CAPABILITY'});
     for (const origin of ['http://127.0.0.1:4000/', 'http://localhost:4000', 'https://127.0.0.1:4000', 'http://127.0.0.1:4000@example.com', '']) {
       expect(admit(root, portable, {MILLFORGE_RUNTIME_TRIAL: origin})).toMatchObject({code: 'INVALID_INPUT'});
     }
+  });
+});
+
+describe('a runtime trial on the default installation', () => {
+  it('cannot use a stored OAuth connection', async () => {
+    const need = {...portable, capabilities: ['agent', 'oauth', 'openai-responses']};
+    await expect(admitRuntime(need, {MILLFORGE_RUNTIME_TRIAL: 'http://127.0.0.1:4000'})).rejects.toMatchObject({code: 'UNSUPPORTED_CAPABILITY'});
+    await expect(admitRuntime(need, {})).resolves.toMatchObject({evidence: {state: 'default', trial_origin: null}});
   });
 });
 

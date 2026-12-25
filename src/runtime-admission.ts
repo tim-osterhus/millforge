@@ -9,7 +9,7 @@ import {
   type Json, type Obj, type Profile, type RuntimeEvidence, MillforgeError, canonical, choice, digest, exact, list, object,
   parseJson, refuse, relative, sourcePin, text, uniqueStrings,
 } from './contracts.js';
-import {type CatalogBinding, exactVersion} from './contracts-v8.js';
+import {type CatalogBinding, exactVersion, hasChecks, trialOrigin} from './contracts-v8.js';
 import {conformanceSuite, defaultPi, millforgeVersion, piVersion} from './versions.js';
 
 const scope = '@earendil-works/';
@@ -18,7 +18,7 @@ const entryPoints = [
   ...entryPackages,
   ...['anthropic-messages', 'openai-completions', 'openai-responses'].map(api => `${scope}pi-ai/api/${api}`),
 ];
-const trialKey = 'MILLFORGE_CONFORMANCE_KEY';
+const trialKey = 'MILLFORGE_CONFORMANCE_KEY', trialSecret = 'synthetic-conformance-key';
 const recheck = 'Check and select this installation again, or reinstall the default.';
 
 export interface Component {path: string; stat_sha256: string}
@@ -27,7 +27,6 @@ export interface RuntimeAdmission {
   /** Where the components live and what their files looked like when they were checked. */
   root: string;
   components: Component[];
-  trial_origin?: string;
 }
 export interface RuntimeNeed {
   /** Capabilities the launch will use. Names outside the check suite only ever run on the default. */
@@ -93,11 +92,13 @@ async function manifestOf(file: string): Promise<Obj> {
 /** Follow every Pi package from the module that imports it, starting with Millforge itself. */
 async function piGraph(): Promise<PiPackage[]> {
   const found = new Map<string, PiPackage>();
-  const queue = entryPackages.map(name => ({name, from: import.meta.url}));
+  const queue = entryPackages.map(name => ({name, from: import.meta.url, optional: false}));
   for (let next = queue.shift(); next; next = queue.shift()) {
-    const {name, from} = next;
+    const {name, from, optional} = next;
     let file: string | undefined;
     try { file = findPackageJSON(name, from); } catch { /* Reported below with the package name. */ }
+    // npm leaves out optional packages that belong to another platform.
+    if (!file && optional) continue;
     if (!file) refuse(`${name} is not installed. Reinstall Millforge in a new prefix.`, 'RUNTIME_DRIFT');
     file = await fs.realpath(file);
     const dir = path.dirname(file), seen = found.get(name);
@@ -110,7 +111,7 @@ async function piGraph(): Promise<PiPackage[]> {
     found.set(name, {name, version: exactVersion(manifest.version), dir});
     for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
       for (const dependency of Object.keys(object(manifest[field] ?? {}))) {
-        if (dependency.startsWith(scope)) queue.push({name: dependency, from: pathToFileURL(file).href});
+        if (dependency.startsWith(scope)) queue.push({name: dependency, from: pathToFileURL(file).href, optional: field === 'optionalDependencies'});
       }
     }
   }
@@ -169,7 +170,7 @@ export const defaultOnly = (feature: string): RuntimeNeed =>
 interface Recipe {
   millforge: {version: string; files_sha256: string};
   pi: {version: string; source_commit: string; packages: {name: string; version: string; sha256: string}[]};
-  project: {lock_sha256: string; tree_sha256: string};
+  project: {manifest_sha256: string; lock_sha256: string; tree_sha256: string};
   environment: {node: string; platform: string; arch: string};
   capabilities: string[];
 }
@@ -283,9 +284,14 @@ export function recheckRuntime({root, components}: Pick<RuntimeAdmission, 'root'
 export async function admitRuntime(need: RuntimeNeed, env: NodeJS.ProcessEnv): Promise<RuntimeAdmission> {
   const trial = env.MILLFORGE_RUNTIME_TRIAL;
   if (trial !== undefined) {
-    if (!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(trial)) refuse('MILLFORGE_RUNTIME_TRIAL must name a loopback origin');
+    if (!trialOrigin.test(trial)) refuse('MILLFORGE_RUNTIME_TRIAL must name a loopback origin');
     if (!need.portable) refuse('A runtime trial accepts only portable profiles.', 'UNSUPPORTED_CAPABILITY');
-    if (need.credential_env !== null && need.credential_env !== trialKey) refuse(`A runtime trial accepts only ${trialKey}.`, 'AUTH_UNAVAILABLE');
+    // This also keeps stored OAuth connections out of a trial.
+    const unchecked = need.capabilities.find(name => !hasChecks(name));
+    if (unchecked) refuse(`A runtime trial cannot use ${unchecked}.`, 'UNSUPPORTED_CAPABILITY');
+    if (need.credential_env !== null && (need.credential_env !== trialKey || env[trialKey] !== trialSecret)) {
+      refuse(`A runtime trial accepts only the synthetic ${trialKey}.`, 'AUTH_UNAVAILABLE');
+    }
   }
   const own = await fs.realpath(path.dirname(findPackageJSON(import.meta.url)!));
   const millforge = packageDigest(path.join(own, 'dist', 'node', 'src'));
@@ -300,8 +306,8 @@ export async function admitRuntime(need: RuntimeNeed, env: NodeJS.ProcessEnv): P
   let approval: RuntimeEvidence['approval'] = null, capabilities = [...need.capabilities];
   let root = path.parse(own).root, components: Component[];
   // Take the metadata snapshot before reading contents, so a later write cannot pass both checks.
-  const measure = () => {
-    components = [path.join(own, 'dist', 'node', 'src'), ...packages.map(item => item.dir)].map(dir => {
+  const measure = (snapshot = true) => {
+    if (snapshot) components = [path.join(own, 'dist', 'node', 'src'), ...packages.map(item => item.dir)].map(dir => {
       const rel = path.relative(root, dir).split(path.sep).join('/');
       return {path: rel, stat_sha256: statDigest(root, rel)};
     });
@@ -330,9 +336,6 @@ export async function admitRuntime(need: RuntimeNeed, env: NodeJS.ProcessEnv): P
     sourceCommit = recipe.value.pi.source_commit;
     if (trial !== undefined) {
       measured = measure();
-      if (canonical(measured as unknown as Json) !== canonical(recipe.value.pi.packages as unknown as Json)) {
-        refuse(`The installed Pi files differ from the recipe. ${recheck}`, 'RUNTIME_DRIFT');
-      }
     } else {
       const {conformance, selection} = await readSelection(project, version, recipe);
       ({components, capabilities} = selection.value);
@@ -340,13 +343,18 @@ export async function admitRuntime(need: RuntimeNeed, env: NodeJS.ProcessEnv): P
       const extra = componentPaths(project).find(name => !components.some(item => item.path === name));
       if (extra) refuse(`${extra} was added after approval. ${recheck}`, 'RUNTIME_DRIFT');
       recheckRuntime({root, components});
-      measured = recipe.value.pi.packages;
+      measured = measure(false);
       approval = {recipe_sha256: recipe.sha256, conformance_sha256: conformance.sha256, selection_sha256: selection.sha256,
         lock_sha256: recipe.value.project.lock_sha256, tree_sha256: recipe.value.project.tree_sha256};
     }
+    if (canonical(measured as unknown as Json) !== canonical(recipe.value.pi.packages as unknown as Json)) {
+      refuse(`The installed Pi files differ from the recipe. ${recheck}`, 'RUNTIME_DRIFT');
+    }
+    for (const [name, expected] of [['package.json', recipe.value.project.manifest_sha256], ['package-lock.json', recipe.value.project.lock_sha256]] as const) {
+      if (sha256(await fs.readFile(path.join(project, name))) !== expected) refuse(`${name} differs from the recipe. ${recheck}`, 'RUNTIME_DRIFT');
+    }
   }
-  const missing = need.capabilities.find(name => !capabilities.includes(name) ||
-    !isDefault && !Object.hasOwn(conformanceSuite.checks, name));
+  const missing = need.capabilities.find(name => !capabilities.includes(name) || !isDefault && !hasChecks(name));
   if (missing) refuse(`${missing} is not approved for Pi ${version}. Use the default installation for it.`, 'UNSUPPORTED_CAPABILITY');
 
   let catalog: CatalogBinding | null = null;
@@ -358,9 +366,9 @@ export async function admitRuntime(need: RuntimeNeed, env: NodeJS.ProcessEnv): P
       refuse(`The installed catalog entry for ${provider}/${id} differs from this profile's snapshot. Review it with millforge profile recatalog.`, 'CATALOG_DRIFT');
     }
   }
-  return {root, components: components!, ...(trial === undefined ? {} : {trial_origin: trial}),
+  return {root, components: components!,
     evidence: {state: trial !== undefined ? 'trial' : isDefault ? 'default' : 'approved', millforge_sha256: millforge,
-      pi: {version, source_commit: sourceCommit, packages: measured}, capabilities: [...capabilities].sort(), approval, catalog}};
+      pi: {version, source_commit: sourceCommit, packages: measured}, capabilities: [...capabilities].sort(), approval, catalog, trial_origin: trial ?? null}};
 }
 
 /** In a trial, model requests keep their selected URL in the records but only ever reach the loopback peer. */
