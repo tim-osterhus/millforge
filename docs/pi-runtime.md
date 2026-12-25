@@ -1,6 +1,6 @@
 # Millforge: portable profiles and finite Pi runs
 
-Millforge 0.2.2 supports native profiles, opt-in Pi Codemode and
+Millforge 0.2.3 supports native profiles, opt-in Pi Codemode and
 optional Python execution. Native reasoning choices and public Luna OAuth
 retain their existing contracts. The M3 Luna OAuth proof covers its exact Linux artifact and route.
 Automatic in-run OAuth refresh remains unqualified.
@@ -8,26 +8,99 @@ Automatic in-run OAuth refresh remains unqualified.
 ## Install
 
 The npm package requires Node 22.19.0 or newer and pins both Pi packages to
-1.4.0. The historical `millforge` Python package is distributed separately on
+1.4.0. To run it with another Pi version, see [Use another Pi version](#use-another-pi-version). The historical `millforge` Python package is distributed separately on
 PyPI.
 
-Install Millforge 0.2.2 from npm.
+Install Millforge 0.2.3 from npm.
 
 ```sh
 prefix="$HOME/.local/millforge"
-npm install --prefix "$prefix" @millrace-ai/millforge@0.2.2
+npm install --prefix "$prefix" @millrace-ai/millforge@0.2.3
 "$prefix/node_modules/.bin/millforge" profile validate "$prefix/node_modules/@millrace-ai/millforge/profiles/generate"
 ```
 
-To verify a staged 0.2.2 tarball, install it into a separate prefix.
+To verify a staged 0.2.3 tarball, install it into a separate prefix.
 
 ```sh
 prefix="$HOME/.local/millforge-candidate"
-npm install --prefix "$prefix" /absolute/path/millrace-ai-millforge-0.2.2.tgz
+npm install --prefix "$prefix" /absolute/path/millrace-ai-millforge-0.2.3.tgz
 "$prefix/node_modules/.bin/millforge" profile validate "$prefix/node_modules/@millrace-ai/millforge/profiles/generate"
 ```
 
 From a built source tree, use `node /absolute/millforge/dist/node/src/cli.js`. Pure commands do not load Pi. Owned run and auth-command children load public Pi only after their environments exist.
+
+## Use another Pi version
+
+Millforge installs Pi 1.4.0 by default. That installation needs no setup, and
+each launch compares its Pi files with the digests in this release.
+
+To use another version, create a separate npm project for it. Millforge starts
+there only after you have reviewed a recipe, run the offline checks and selected
+the result. Your default installation stays as it is.
+
+1. Create an empty project that installs the same Millforge archive. Add an
+   exact root override for every `@earendil-works` package. This example shows two:
+
+   ```json
+   {
+     "private": true,
+     "dependencies": {"@millrace-ai/millforge": "file:millrace-ai-millforge-0.2.3.tgz"},
+     "overrides": {"@earendil-works/pi-ai": "X.Y.Z", "@earendil-works/pi-coding-agent": "X.Y.Z"}
+   }
+   ```
+
+2. Create and review `package-lock.json`, then run
+   `npm ci --ignore-scripts --omit=dev`. Keep the npm cache for the next steps.
+3. Get `conformance/pi-runtime.mjs` from the source tag of your Millforge version.
+   It is a separate file and not part of the npm package. Draft the recipe:
+
+   ```sh
+   mkdir /absolute/project/millforge-runtime
+   node pi-runtime.mjs facts --project /absolute/project --artifact ARCHIVE --cache NPM_CACHE \
+     --source-commit PI_COMMIT --capabilities generate,agent,openai-completions > recipe.json
+   ```
+
+   Compare it with the Pi release you meant to install, then save it as
+   `millforge-runtime/recipe.json` in the project.
+4. Run the checks with the SHA-256 of the recipe you reviewed. They use a scripted
+   loopback peer and a synthetic key:
+
+   ```sh
+   node pi-runtime.mjs check --project /absolute/project --artifact ARCHIVE --cache NPM_CACHE \
+     --recipe-sha256 RECIPE_SHA256
+   ```
+
+5. Read `conformance.json`. If you accept it, select the capabilities you want:
+
+   ```sh
+   node pi-runtime.mjs select --project /absolute/project --artifact ARCHIVE \
+     --recipe-sha256 RECIPE_SHA256 --conformance-sha256 REPORT_SHA256 \
+     --capabilities generate,agent,openai-completions
+   ```
+
+Run the new installation by its absolute path,
+`/absolute/project/node_modules/.bin/millforge`. To go back, use the earlier
+path again. A running session keeps the installation it started with. Leave both
+directories unchanged until their sessions have closed.
+
+These capabilities can be selected: `generate`, `agent`, `openai-completions`,
+`anthropic-messages`, `pinned-catalog` and `tui`. All of them need the ordinary
+checks. OAuth, Responses, Codemode, Python and the optimizer run only on the
+default installation.
+
+Another Pi version runs only [portable profiles](#profile-v7-portable-profiles).
+Every launch checks the approval, the package graph and the metadata of every
+installed file before it loads Pi. Copying or restoring the project changes that
+metadata, so check and select it again afterwards.
+
+| Code | Meaning | What to do |
+| --- | --- | --- |
+| `RUNTIME_UNAPPROVED` | An approval file is missing, invalid or does not cover a required check. | Check and select this installation, or use the default. |
+| `RUNTIME_DRIFT` | Files, versions or the environment differ from what was approved. | Check and select again. For the default, reinstall Millforge. |
+| `CATALOG_DRIFT` | The installed model catalog differs from the profile's snapshot. | Review the change with `profile recatalog`. |
+
+The approval protects against accidental changes. A user who can write to the
+project can also replace its approval files.
 
 ## Terminal UI
 
@@ -39,8 +112,8 @@ command to select the installed agent example. Configure its endpoint before
 relaunching.
 
 Pi provides the editor, transcript, streaming and turn controls. The launcher
-admits ordinary profile-v1 and profile-v2 agents with no authentication or a
-named environment credential. Interactive OAuth is unavailable. Use finite
+admits ordinary profile-v1, profile-v2 and profile-v7 agents with no
+authentication or a named environment credential. Interactive OAuth is unavailable. Use finite
 `millforge run` for OAuth and profile-v3 Codemode. The TUI refuses Python R1
 profiles.
 
@@ -142,6 +215,32 @@ First worker admission needs a stored lease covering the full original run plus 
 
 Auth receipts use a new exclusive 0600 file, default `auth-home/receipts/<UUID>.json`; `--receipt FILE` selects another new path. Status is completed/failed/cancelled/uncertain. Net snapshot changes count store mutations; unobservable refresh starts are null. Pre-capture capability/auth refusal exits 2 and leaves only owned Pi/temp directories plus `diagnostic.json`, without completed-run records.
 
+## Profile v7: portable profiles
+
+Profile v7 is profile v2 without a fixed Pi version. Convert an existing v2
+profile into a new directory:
+
+```text
+profile convert /absolute/v2-profile /absolute/v7-profile --id NEW_ID
+```
+
+The command prints the differences and leaves the source unchanged. Only two
+parts change:
+
+- `runtime` is `{"binding_version":3,"requires":[...]}`. `requires` lists what the
+  profile needs from Pi, such as `agent` and `openai-completions`. It must match
+  the rest of the profile. `--pi-version X.Y.Z` adds an exact `pi_version` pin.
+- `pinned-catalog` metadata gains a `snapshot` with the digests of the catalog file
+  and the model entry. If the installed catalog differs, the run stops with
+  `CATALOG_DRIFT`. `profile recatalog SOURCE DEST --id NEW_ID` makes a new profile
+  with the current entry and shows what changed.
+
+Other profile versions keep their fixed Pi 1.4.0 and cannot be converted.
+
+Runs write capture, trace and result v8. The capture's `runtime` field records the
+Pi packages and digests measured at launch, and any approval that was used.
+`inspect` reads these records without Pi.
+
 ## Profile v3: optional codemode
 
 To select codemode, retain all required v2 manifest fields and use this capability-specific portion:
@@ -196,7 +295,7 @@ for the scripted baseline scope.
 
 ## Optional optimizer
 
-Millforge 0.2.2 includes `bundles/millrace-ai-millforge-optimization-0.1.2.tgz`.
+Millforge 0.2.3 includes `bundles/millrace-ai-millforge-optimization-0.1.3.tgz`.
 Installing Millforge leaves that archive inert. The optimizer has no runtime
 npm dependencies. Install it into a separate prefix to use `millforge optimize`.
 
@@ -205,7 +304,7 @@ to the bundled optimizer archive digest in the release checksums.
 
 ```sh
 optimizer_prefix="${HOME:?Set HOME to your home directory}/.local/millforge-optimizer-candidate"
-optimizer_archive="$prefix/node_modules/@millrace-ai/millforge/bundles/millrace-ai-millforge-optimization-0.1.2.tgz"
+optimizer_archive="$prefix/node_modules/@millrace-ai/millforge/bundles/millrace-ai-millforge-optimization-0.1.3.tgz"
 optimizer_bin="$optimizer_prefix/node_modules/.bin/millforge-optimize"
 printf '%s  %s\n' "${optimizer_sha256:?Set the verified optimizer archive digest}" "$optimizer_archive" |
   sha256sum --check --strict - &&
@@ -220,7 +319,7 @@ delegating. The `protocol` command checks the add-on identity only.
 
 ### Protected Codemode deployment
 
-Base 0.2.2 and optimizer 0.1.2 admit `prepare` and `run` for the bounded
+Base 0.2.3 and optimizer 0.1.3 admit `prepare` and `run` for the bounded
 scripted Codemode baseline. The operator supplies the protected layout,
 matching installed package identities, campaign authority and qualification
 for that deployment. Deployed Codemode `candidate` and `adopt` remain disabled.
@@ -264,7 +363,7 @@ install the pinned wheels and admit the interpreter and bridge.
 Profile v5 selects agent mode, `tools: ["python_exec"]` and
 `capabilities: {"extensions":["python-exec/v1","python-context/v1"],"packages":[]}`.
 It requires the same restricted actor and keyless loopback route as profile v4.
-Use the separate context sidecar for Millforge 0.2.2. The custodian supplies a
+Use the separate 0.2.2 context sidecar. Its files have not changed since that release. The custodian supplies a
 `millforge-python-admission/v2` manifest with bridge protocol
 `context-preload/v1`. The historical inline profile uses its v1 manifest
 and the released 0.2.1 bridge.
@@ -324,6 +423,8 @@ Profiles are ordinary directories with `profile.json`, explicit text resources a
 ```text
 profile create DIR --from MANIFEST.json
 profile clone SOURCE DEST --id ID
+profile convert SOURCE DEST --id ID [--pi-version X.Y.Z]
+profile recatalog SOURCE DEST --id ID
 profile select DIR
 profile show DIR
 profile validate DIR
@@ -364,7 +465,7 @@ The source contract names capture facts without fixing all nested serialization.
 - `schema`, `request_id`, `profile_digest`, `limits`, `cwd`, `resources`, `system_prompt`, `tool_names`, `tool_schemas`, `binding`, `credential_env`, `versions`, `external_tools`.
 - Each resource is `{path,sha256,kind,size}` in authored order. Each tool schema is `{name,sha256}` in exact captured tool order.
 - Legacy v1 `binding` is `{api,version,provider_id,base_url,source_pin,compat,options}`. Version is 1 and source pin is Pi `4a080252f06caf63a525d7873c5d94d3c23887e0`. Options are exactly `{temperature,top_p,thinking,max_retries}`, matching the profile with thinking `off` and retries 0.
-- `versions` is `{millforge,pi,node,platform}`. The candidate writes Millforge `0.2.2` and Pi `1.4.0`. Inspection accepts `0.2.0` and `0.2.1` for ordinary and Codemode record families. The historical inline Python family begins at `0.2.1`. Context-as-data records require `0.2.2`. Inspection preserves the producer saved in each record and refuses unknown versions.
+- `versions` is `{millforge,pi,node,platform}`. New runs write Millforge `0.2.3` and the Pi version that was measured at launch, which is `1.4.0` for every profile except v7. Inspection also accepts `0.2.0`, `0.2.1` and `0.2.2` for ordinary and Codemode record families. The historical inline Python family begins at `0.2.1`. Context-as-data records begin at `0.2.2`. Portable v8 records begin at `0.2.3`. Inspection preserves the producer saved in each record and refuses unknown versions.
 - External executable entries are `{name,path,sha256,size,stat}`; stat is `{dev,ino,mode,mtime_ms}`. Entries match only selected find/fd and grep/rg; no filesystem probe occurs during inspect.
 
 Compatibility data accepts only fields and nested types from the pinned public Pi OpenAICompletionsCompat or AnthropicMessagesCompat declarations. OpenAI authored controls remain required and must match. This validates explicitly supplied compatibility data; it does not resolve defaults. Pi's actual `getCompat`/`detectCompat` are private at this pin. That private resolved object cannot be observed through the pinned public seams. The selected v2 amendment below instead records authored intent, bounded public observations and explicit unknown internal resolution. M1 imports neither private Pi modules nor a copied compatibility resolver. Offline fixtures deliberately use fake provider/schema facts and are not runtime evidence.

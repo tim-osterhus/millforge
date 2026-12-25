@@ -1,12 +1,12 @@
 # Millforge
 
-Millforge is a Node.js host for portable Pi profiles and finite agent invocations. It captures the effective configuration and public records so an operator can inspect a run. `@millrace-ai/millforge` requires Node 22.19.0 or newer and pins Pi packages to 1.4.0.
+Millforge is a Node.js host for portable Pi profiles and finite agent invocations. It captures the effective configuration and public records so an operator can inspect a run. `@millrace-ai/millforge` requires Node 22.19.0 or newer and installs Pi 1.4.0. You can check and approve [another Pi version](docs/pi-runtime.md#use-another-pi-version) in a separate installation.
 
-Install Millforge 0.2.2 and validate the included generate profile without contacting a model endpoint.
+Install Millforge 0.2.3 and validate the included generate profile without contacting a model endpoint.
 
 ```sh
 prefix="$HOME/.local/millforge"
-npm install --prefix "$prefix" @millrace-ai/millforge@0.2.2
+npm install --prefix "$prefix" @millrace-ai/millforge@0.2.3
 "$prefix/node_modules/.bin/millforge" profile validate "$prefix/node_modules/@millrace-ai/millforge/profiles/generate"
 ```
 
@@ -18,13 +18,13 @@ Profiles are directories with a manifest and selected text resources. The CLI su
 
 `generate` sends one direct public Pi AI request without tools. `agent` uses one Pi `AgentSession`. Pi owns the agent loop. The default agent tools are Pi's read, bash, edit and write, with optional grep, find and ls. Profiles and tool selection do not sandbox host access. Selected external tools require admitted binaries. The runtime does not download them.
 
-Profile v2 supports native reasoning choices and the public OpenAI Responses OAuth route. Authentication uses a Millforge-owned connection, not a billing fallback. The first worker admission requires a lease covering the run. Automatic in-run refresh is not qualified. See [Pi runtime](docs/pi-runtime.md) for the defaults, auth lifecycle and limits.
+Profile v2 supports native reasoning choices and the public OpenAI Responses OAuth route. Authentication uses a Millforge-owned connection, not a billing fallback. The first worker admission requires a lease covering the run. Automatic in-run refresh is not qualified. Profile v7 is the portable form of v2 for use with more than one Pi version. See [Pi runtime](docs/pi-runtime.md) for the defaults, auth lifecycle and limits.
 
 ## Terminal UI
 
 Run `millforge` in a terminal to open Pi with the selected profile, or use
 `millforge tui --profile DIR`. The launcher supports Linux and macOS terminals.
-It accepts ordinary v1 and v2 agent profiles with no credential or a named
+It accepts ordinary v1, v2 and v7 agent profiles with no credential or a named
 environment credential. Use finite `millforge run` for OAuth or Codemode.
 
 The terminal session keeps its history in memory. Use `/millforge` for profile and
@@ -59,7 +59,7 @@ matching optimizer and a protected deployment. See the [deployment requirements]
 
 ## Optional optimization
 
-Millforge 0.2.2 includes the optimizer 0.1.2 archive as an inert file.
+Millforge 0.2.3 includes the optimizer 0.1.3 archive as an inert file.
 Install the archive explicitly to use `millforge optimize` for finite Harness²
 campaigns. Campaigns require operator approval, and adoption requires separate
 approval. See [optimizer installation and protected deployment](docs/pi-runtime.md#optional-optimizer).

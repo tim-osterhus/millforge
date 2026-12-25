@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.3 - Unreleased
+
+- Name the reason when a terminal response has an unsupported outcome.
+- Add portable profile v7 and its v8 records. `profile convert` makes a v7 copy of a v2 profile. `profile recatalog` renews its catalog snapshot.
+- Check installed Pi files before loading them. Another Pi version can run ordinary profiles from a separate npm project after offline checks and an explicit selection. Pi 1.4.0 stays the default. No other version has been checked yet.
+- Refuse changed or unapproved installations with `RUNTIME_UNAPPROVED`, `RUNTIME_DRIFT` or `CATALOG_DRIFT`.
+- Bundle optimizer 0.1.3, paired with this version. Older records and campaigns remain readable.
+- Keep the source of both Python sidecars in the repository, with a script that rebuilds the released 0.2.2 archives. Their files have not changed.
+
 ## 0.2.2
 
 - Add Python context-as-data in profile v5 and one host-mediated query in profile v6. On Linux, profile v5 uses the context sidecar with admission v2. Profile v6 uses the R2 query sidecar with admission v3.
