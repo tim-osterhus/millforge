@@ -39,7 +39,7 @@ try{
  await contracts.write(declineApproval,{...(await contracts.json(approval)),destination:declined,decision:'decline'});
  await evaluation.adopt(loaded,path.join(assessed,'report.json'),declineApproval,declined,f.deps);
  try{await method.runCampaign(loaded.dir,path.join(f.root,'approval.json'),f.deps);throw new Error('rerun unexpectedly accepted');}catch(e){if(!String(e.message).includes('already started'))throw e;}
- const identity=await run('protocol',optimizer,['protocol']);if(!contracts.same(identity,{protocol:'millforge-optimization/v1',package:'@millrace-ai/millforge-optimization',version:'0.1.2'}))throw new Error('protocol mismatch');
+ const identity=await run('protocol',optimizer,['protocol']);if(!contracts.same(identity,{protocol:'millforge-optimization/v1',package:'@millrace-ai/millforge-optimization',version:'0.1.3'}))throw new Error('protocol mismatch');
  const installedManifest=await contracts.json(path.resolve(path.dirname(base),'../../../package.json'));
  assert.equal(installedManifest.name,'@millrace-ai/millforge');
  assert.equal(installedManifest.version,'0.2.3');
