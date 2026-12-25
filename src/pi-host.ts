@@ -5,12 +5,14 @@ import {spawn,type ChildProcess} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
 import type {AgentSession,ResourceLoader,BashOperations,ToolDefinition} from '@earendil-works/pi-coding-agent';
 import type {AssistantMessage,Credential,CredentialStore} from '@earendil-works/pi-ai';
-import {type Closure,type Json,type Obj,type Result,type Code,currentRuntimeGuards,MillforgeError,bytes,canonical,object,parseJson,refuse,tightenLimits,validateTerminal} from './contracts.js';
+import {type Closure,type Json,type Obj,type Result,type RecordCode,currentRuntimeGuards,MillforgeError,bytes,canonical,object,parseJson,refuse,tightenLimits,validateTerminal} from './contracts.js';
 import {finishCapture,prepareCapture,publishPreparedInputs,TraceWriter} from './artifacts.js';
 import {hash,loadProfile,publicError,regularFile} from './profile.js';
 import {type WorkerInput,type WorkerReply,verifyExecutables} from './lifecycle.js';
 import {createBinding} from './bindings.js';
-import {millforgeVersion,piVersion} from './versions.js';
+import {millforgeVersion} from './versions.js';
+import {recheckRuntime,trialFetch} from './runtime-admission.js';
+import {ordinaryProfile} from './contracts-v8.js';
 import {CodemodeGuard,assertCodemodeRoots,codemodeDeclarations,materializeCodemode} from './codemode-host.js';
 import {pythonObservationLimit,pythonToolName,pythonToolSchema,validatePythonArguments} from './contracts-v5.js';
 import {contextBridgeProtocol,contextPrompt,describeContext,type PreloadProblem} from './contracts-v6.js';
@@ -69,6 +71,7 @@ async function temporaryFiles(root:string):Promise<string[]>{
   const result:string[]=[];for(const name of await fs.readdir(root)){const file=path.join(root,name),st=await fs.lstat(file);if(!st.isFile()||st.isSymbolicLink())refuse('unowned temporary entry','CLOSURE_UNCERTAIN');result.push('tmp/'+name);}return result.sort();
 }
 export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCredential?:()=>Promise<string|undefined>):Promise<WorkerReply>{
+  recheckRuntime(input.runtime);
   const started=performance.now(),deadline=started+Number(BigInt(input.deadlineNs)-process.hrtime.bigint())/1e6,loaded=await loadProfile(input.profileDir),limits=tightenLimits(loaded.profile,input.request.limits);
   const query=loaded.profile.schema==='millforge-profile/v6';
   const context=query||loaded.profile.schema==='millforge-profile/v5'?describeContext(input.request.context):undefined;
@@ -82,6 +85,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     if(!/^\/tmp\/mfpy-[A-Za-z0-9]+$/.test(scratch)||await fs.realpath(scratch)!==scratch||!stat.isDirectory()||
        (stat.mode&0o777)!==0o700||stat.uid!==process.getuid?.())refuse('Python R1 scratch directory changed','UNSUPPORTED_CAPABILITY');
   }
+  const portable=loaded.profile.schema==='millforge-profile/v7',{evidence}=input.runtime;
   const codemode=loaded.profile.schema==='millforge-profile/v3',successor=loaded.profile.schema!=='millforge-profile/v1';let run=await prepareCapture(input.dir,loaded,input.request,successor);await fs.mkdir(path.join(input.dir,'pi','bin'),{recursive:true,mode:0o700});await fs.mkdir(path.join(input.dir,'tmp'),{mode:0o700});if(codemode)await fs.mkdir(path.join(input.dir,'pi','codemode-loader'),{mode:0o700});
   if(process.env.PI_OFFLINE!=='1'||process.env.PI_CODING_AGENT_DIR!==path.join(input.dir,'pi')||process.env.TMPDIR!==path.join(input.dir,'tmp'))refuse('worker environment was not prepared','UNSUPPORTED_CAPABILITY');
   if(codemode&&(process.env.PI_CODEMODE_MAX_WORKERS!=='1'||process.env.HOME!==path.join(input.dir,'pi')||process.env.TMP!==process.env.TMPDIR||process.env.TEMP!==process.env.TMPDIR))refuse('codemode worker environment was not prepared','UNSUPPORTED_CAPABILITY');
@@ -292,7 +296,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     }catch(error){problem??=publicError(error);controller.abort();throw problem;}
   };
   try{
-    binding=await createBinding({profile:loaded.profile,limits,signal:controller.signal,deadline,onTrace:emit,profileDigest:loaded.digest,...(query?{queryRootAllowed:()=>{observeStop();return !problem&&pending.size===0;}}:{}),...(pythonObserver?{pythonObserver}:{}),...(getCredential?{getCredential:async()=>{const value=await getCredential();if(value===undefined)delete input.credential;else input.credential=value;return value;}}:{}),...(input.authHome?{authHome:input.authHome}:{}),...(input.credential===undefined?{}:{credential:input.credential})});
+    binding=await createBinding({profile:loaded.profile.schema==='millforge-profile/v7'?ordinaryProfile(loaded.profile):loaded.profile,sourceCommit:evidence.pi.source_commit,...(input.runtime.trial_origin?{fetch:trialFetch(input.runtime.trial_origin)}:{}),limits,signal:controller.signal,deadline,onTrace:emit,profileDigest:loaded.digest,...(query?{queryRootAllowed:()=>{observeStop();return !problem&&pending.size===0;}}:{}),...(pythonObserver?{pythonObserver}:{}),...(getCredential?{getCredential:async()=>{const value=await getCredential();if(value===undefined)delete input.credential;else input.credential=value;return value;}}:{}),...(input.authHome?{authHome:input.authHome}:{}),...(input.credential===undefined?{}:{credential:input.credential})});
     if(successor)run=await publishPreparedInputs(run);
     let prompt=loaded.profile.instructions,schemas:{name:string;sha256:string}[]=[],names:string[]=[];
     if(loaded.profile.mode==='agent'){
@@ -350,7 +354,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
         }
       }catch(error){if(codemode||python)problem??=publicError(error);else problem=publicError(error);controller.abort();}});
     }else{prompt=[prompt,...loaded.profile.assets.map(a=>loaded.assets.get(a.path)!.toString('utf8'))].filter(Boolean).join('\n\n');}
-    const boundary=await finishCapture(run,{schema:query?'millforge-capture/v7':context?'millforge-capture/v6':python?'millforge-capture/v5':codemode?'millforge-capture/v4':successor?'millforge-capture/v3':'millforge-capture/v2',request_id:input.request.request_id,profile_digest:loaded.digest,limits,cwd:input.request.workspace,resources:loaded.resources,system_prompt:prompt,tool_names:names,tool_schemas:schemas,...declarations,...(query?{request_query:requestQuery}:{}),...(context?{request_context:context,python:{...python!.capture,bridge_protocol:query?queryBridgeProtocol:contextBridgeProtocol}}:python?{python:python.capture}:{}),binding:binding.binding,...(loaded.profile.schema==='millforge-profile/v1'?{credential_env:loaded.profile.model.credential_env}:{runtime_guards:currentRuntimeGuards}),versions:{millforge:millforgeVersion,pi:piVersion,node:process.versions.node,platform:process.platform},external_tools:input.tools});
+    const boundary=await finishCapture(run,{schema:portable?'millforge-capture/v8':query?'millforge-capture/v7':context?'millforge-capture/v6':python?'millforge-capture/v5':codemode?'millforge-capture/v4':successor?'millforge-capture/v3':'millforge-capture/v2',request_id:input.request.request_id,profile_digest:loaded.digest,limits,cwd:input.request.workspace,resources:loaded.resources,system_prompt:prompt,tool_names:names,tool_schemas:schemas,...declarations,...(query?{request_query:requestQuery}:{}),...(context?{request_context:context,python:{...python!.capture,bridge_protocol:query?queryBridgeProtocol:contextBridgeProtocol}}:python?{python:python.capture}:{}),binding:binding.binding,...(loaded.profile.schema==='millforge-profile/v1'?{credential_env:loaded.profile.model.credential_env}:{runtime_guards:currentRuntimeGuards}),...(portable?{runtime:evidence}:{}),versions:{millforge:millforgeVersion,pi:evidence.pi.version,node:process.versions.node,platform:process.platform},external_tools:input.tools});
     trace=new TraceWriter(input.dir,boundary,started);emit('capture',{profile_digest:loaded.digest});
     const abortCleanup=():void=>{
       // The R2 exchange owns interruption and keeps reading for the correlated cell end.
@@ -383,10 +387,10 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
   const status=problem?(problem.code==='CANCELLED'?'cancelled':problem.code==='TIMEOUT'?'timeout':'failed'):'completed';
   try{trace.append('terminal',{status,code:problem?.code??null});trace.append('closure',closure as unknown as Obj);}finally{trace.close();}
   if(binding.query&&!binding.query.ledger.closed())refuse('owned model iteration or response reader did not join','CLOSURE_UNCERTAIN');
-  const draft:Result={schema:query?'millforge-result/v7':context?'millforge-result/v6':python?'millforge-result/v5':codemode?'millforge-result/v4':successor?'millforge-result/v3':'millforge-result/v2',request_id:input.request.request_id,profile_id:loaded.profile.profile_id,profile_digest:loaded.digest,mode:loaded.profile.mode,status,domain_outcome:problem?null:domain,output:problem?null:output,diagnostic:problem?{code:problem.code as Exclude<Code,'OPTIMIZER_UNAVAILABLE'>,message:problem.message}:null,counts:{...binding.query?.ledger.counts(),model_requests:trace.modelStarts,tool_calls:guard?.toolCalls??tools,...(guard?{nested_tool_calls:guard.nestedCalls}:{}),input_bytes:bytes(input.request.task)+input.request.context.reduce((sum,v)=>sum+bytes(v),0),output_bytes:outputBytes,trace_bytes:trace.size,usage:binding.usage() as unknown as Json,backend_requests:null,cost:null},timing:{started_at:input.startedAt,ended_at:new Date().toISOString(),elapsed_ms:performance.now()-started},closure,artifacts:[]};
+  const draft:Result={schema:portable?'millforge-result/v8':query?'millforge-result/v7':context?'millforge-result/v6':python?'millforge-result/v5':codemode?'millforge-result/v4':successor?'millforge-result/v3':'millforge-result/v2',request_id:input.request.request_id,profile_id:loaded.profile.profile_id,profile_digest:loaded.digest,mode:loaded.profile.mode,status,domain_outcome:problem?null:domain,output:problem?null:output,diagnostic:problem?{code:problem.code as RecordCode,message:problem.message}:null,counts:{...binding.query?.ledger.counts(),model_requests:trace.modelStarts,tool_calls:guard?.toolCalls??tools,...(guard?{nested_tool_calls:guard.nestedCalls}:{}),input_bytes:bytes(input.request.task)+input.request.context.reduce((sum,v)=>sum+bytes(v),0),output_bytes:outputBytes,trace_bytes:trace.size,usage:binding.usage() as unknown as Json,backend_requests:null,cost:null},timing:{started_at:input.startedAt,ended_at:new Date().toISOString(),elapsed_ms:performance.now()-started},closure,artifacts:[]};
   return {draft,spills};
 }
 if(process.env.MILLFORGE_WORKER==='1'&&process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   const abort=new AbortController();let running=false,credentialReply:((value:string|undefined)=>void)|undefined;process.on('SIGTERM',()=>abort.abort());process.on('SIGINT',()=>abort.abort());
-  process.on('message',(value:WorkerInput|{cancel:true}|{credentialReply:true;credential?:string})=>{if('cancel'in value){abort.abort();return;}if('credentialReply'in value){credentialReply?.(value.credential);credentialReply=undefined;return;}if(running)return;running=true;void executeWorker(value,abort.signal,()=>new Promise(resolve=>{credentialReply=resolve;process.send?.({credentialRequest:true});})).then(reply=>{process.send?.({reply},undefined,{},()=>{process.exit(0);});},error=>{process.send?.({error:{code:publicError(error).code}},undefined,{},()=>{process.exit(2);});});});process.send?.({ready:true});
+  process.on('message',(value:WorkerInput|{cancel:true}|{credentialReply:true;credential?:string})=>{if('cancel'in value){abort.abort();return;}if('credentialReply'in value){credentialReply?.(value.credential);credentialReply=undefined;return;}if(running)return;running=true;void executeWorker(value,abort.signal,()=>new Promise(resolve=>{credentialReply=resolve;process.send?.({credentialRequest:true});})).then(reply=>{process.send?.({reply},undefined,{},()=>{process.exit(0);});},error=>{const {code,message}=publicError(error);process.send?.({error:{code,message}},undefined,{},()=>{process.exit(2);});});});process.send?.({ready:true});
 }

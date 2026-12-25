@@ -18,11 +18,16 @@ export async function main(args:string[],env:SelectionEnv,write:(value:string)=>
     const [command,subcommand,...rest]=args;let output:unknown;
     if(command==='profile'){
       if(!subcommand)refuse('profile command required');
-      const allowed:Record<string,string[]>={create:['--from'],clone:['--id'],select:[],show:[],validate:[],edit:['--from'],diff:[],export:[],import:[],restore:['--revision']};
+      const allowed:Record<string,string[]>={create:['--from'],clone:['--id'],convert:['--id','--pi-version'],recatalog:['--id'],select:[],show:[],validate:[],edit:['--from'],diff:[],export:[],import:[],restore:['--revision']};
       const flags=allowed[subcommand];if(!flags)refuse('unknown profile command');const {positional:p,options:o}=argumentsFor(rest,flags);
       switch(subcommand){
         case'create':arity(p,1);output={digest:(await createProfile(p[0]!,required(o,'--from'))).digest};break;
         case'clone':arity(p,2);output={digest:(await copyProfile(p[0]!,p[1]!,required(o,'--id'))).digest};break;
+        case'convert':case'recatalog':{
+          arity(p,2);const {convertProfile,recatalogProfile}=await import('./profile-convert.js');
+          const {loaded,diff}=subcommand==='convert'?await convertProfile(p[0]!,p[1]!,required(o,'--id'),o['--pi-version']):await recatalogProfile(p[0]!,p[1]!,required(o,'--id'));
+          output={digest:loaded.digest,diff};break;
+        }
         case'select':arity(p,1);output={path:await selectProfile(p[0]!,env)};break;
         case'show':{arity(p,1);const loaded=await loadProfile(p[0]!);output={profile:loaded.profile,digest:loaded.digest};break;}
         case'validate':arity(p,1);output={valid:true,digest:(await loadProfile(p[0]!)).digest};break;
@@ -45,6 +50,7 @@ export async function main(args:string[],env:SelectionEnv,write:(value:string)=>
       const lease=options['--min-validity-seconds'];if(lease!==undefined&&!/^[1-9]\d*$/.test(lease))refuse('validity must be a positive integer');
       const {runAuthCommand}=await import('./auth.js');return await runAuthCommand({command:subcommand as 'login'|'status'|'refresh'|'logout',provider:required(options,'--provider'),env:{...process.env,...env},...(options['--auth-home']?{authHome:options['--auth-home']}:{}),...(options['--receipt']?{receipt:options['--receipt']}:{}),...(lease===undefined?{}:{minValiditySeconds:integer(Number(lease),1,Math.floor(Number.MAX_SAFE_INTEGER/1000))})});
     }else if(command==='optimize'){
+      const {admitRuntime,defaultOnly}=await import('./runtime-admission.js');await admitRuntime(defaultOnly('optimize'),process.env);
       const {dispatchOptimization}=await import('./optimization-dispatch.js');
       return await dispatchOptimization(args.slice(1),fileURLToPath(import.meta.url),process.env,write,writeError);
     }else refuse('expected profile, inspect or run command');

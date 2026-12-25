@@ -5,6 +5,8 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {refuse, type ProfileV1, type ProfileV2} from './contracts.js';
 import {loadProfile, resolveProfile, type SelectionEnv} from './profile.js';
+import {ordinaryProfile} from './contracts-v8.js';
+import {admitRuntime, recheckRuntime, runtimeNeed} from './runtime-admission.js';
 import type {InteractiveInput} from './interactive-host.js';
 
 export function shellQuote(value: string): string {
@@ -35,13 +37,18 @@ export async function launchInteractive(
     writeError(`Configure the installed agent example for your endpoint, then run:\n  millforge profile select ${shellQuote(example)}\nRelaunch with millforge or millforge tui.\n`);
     return 2;
   }
-  const loaded = await loadProfile(profileDir);
+  const selected = await loadProfile(profileDir);
+  const portable = selected.profile.schema === 'millforge-profile/v7';
+  // The TUI host works with ordinary profiles. A portable one differs only in how its SDK is admitted.
+  const loaded = selected.profile.schema === 'millforge-profile/v7' ? {...selected, profile: ordinaryProfile(selected.profile)} : selected;
   const profile = loaded.profile;
   if ((profile.schema !== 'millforge-profile/v1' && profile.schema !== 'millforge-profile/v2') ||
       profile.mode !== 'agent' ||
       (profile.schema === 'millforge-profile/v2' && profile.model.auth.kind === 'oauth')) {
-    refuse('TUI requires an ordinary v1 or v2 agent profile with none or env authentication. Use millforge run for this profile.', 'UNSUPPORTED_CAPABILITY');
+    refuse('TUI requires an ordinary v1, v2 or v7 agent profile with none or env authentication. Use millforge run for this profile.', 'UNSUPPORTED_CAPABILITY');
   }
+  const need = runtimeNeed(selected.profile);
+  const runtime = await admitRuntime(portable ? {...need, capabilities: [...need.capabilities, 'tui']} : need, process.env);
   const name = credentialName(profile);
   const credential = name === null ? undefined : process.env[name];
   if (name !== null && !credential) refuse('named credential unavailable', 'AUTH_UNAVAILABLE');
@@ -60,6 +67,8 @@ export async function launchInteractive(
   }
 
   try {
+    // The host imports Pi at startup, so this is the last point where a changed file can be refused.
+    recheckRuntime(runtime);
     // Inherit the real foreground terminal. IPC keeps the selected credential out of argv and the child/tool environment.
     const child = fork(fileURLToPath(new URL('./interactive-host.js', import.meta.url)), {
       env, execArgv: [], serialization: 'advanced', stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
@@ -77,7 +86,8 @@ export async function launchInteractive(
     };
     for (const signal of signals) process.on(signal, forward);
     try {
-      const input: InteractiveInput = {root, loaded, ...(credential === undefined ? {} : {credential})};
+      const input: InteractiveInput = {root, loaded, ...(credential === undefined ? {} : {credential}),
+        ...(runtime.trial_origin ? {trialOrigin: runtime.trial_origin} : {})};
       const exit = await new Promise<{code: number | null; signal: NodeJS.Signals | null}>((resolve, reject) => {
         let failure: Error | undefined;
         child.on('error', error => { failure = error; });

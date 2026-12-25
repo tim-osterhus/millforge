@@ -11,6 +11,7 @@ import {contextBridgeProtocol, contextBridgeSha256, contextCollectorSha256} from
 import {executeWorker} from '../src/pi-host.js';
 import {loadProfile} from '../src/profile.js';
 import {loadPythonAdmission, PythonBridge} from '../src/python-r1-host.js';
+import {admitRuntime,runtimeNeed} from '../src/runtime-admission.js';
 
 vi.mock('node:child_process', async importOriginal => ({
   ...await importOriginal<typeof import('node:child_process')>(), spawn: vi.fn(),
@@ -114,7 +115,7 @@ it.skipIf(process.platform !== 'linux').each(['TOOL_ERROR', 'CANCELLED', 'TIMEOU
         return schedule(callback, delay, ...args);
       });
     }
-    const reply = await executeWorker({dir, profileDir,
+    const reply = await executeWorker({runtime:await admitRuntime(runtimeNeed(profile.profile),{}), dir, profileDir,
       request: {schema: 'millforge-request/v1', request_id: 'preload-fixture', profile_id: profile.profile.profile_id,
         profile_digest: profile.digest, expected_mode: 'agent', task: 'Read selected context.', context: ['context fixture'],
         workspace: root, limits: {}, correlation: {}},

@@ -4,10 +4,11 @@ import {
 } from '@earendil-works/pi-ai';
 import {ModelRuntime} from '@earendil-works/pi-coding-agent';
 import {canonical, refuse, type Obj, type ProfileV1, type ProfileV2} from './contracts.js';
+import {trialFetch} from './runtime-admission.js';
 
 const zeroCost = {input: 0, output: 0, cacheRead: 0, cacheWrite: 0};
 
-export async function createInteractiveModel(profile: ProfileV1 | ProfileV2, credential: string | undefined) {
+export async function createInteractiveModel(profile: ProfileV1 | ProfileV2, credential: string | undefined, trialOrigin?: string) {
   const runtime = await ModelRuntime.create({
     credentials: new InMemoryCredentialStore(), modelsStore: new InMemoryModelsStore(),
     modelsPath: null, refreshOnCreate: false, allowModelNetwork: false,
@@ -58,7 +59,7 @@ export async function createInteractiveModel(profile: ProfileV1 | ProfileV2, cre
       openai ? headers.get('authorization') === `Bearer ${credential}` && !headers.has('x-api-key') :
         headers.get('x-api-key') === credential && !headers.has('authorization');
     if (!admitted) refuse('unselected TUI authentication route', 'AUTH_UNAVAILABLE');
-    return globalThis.fetch(input, {...init, redirect: 'error'});
+    return (trialOrigin ? trialFetch(trialOrigin) : globalThis.fetch)(input, {...init, redirect: 'error'});
   };
   const stream: StreamFunction<Api, SimpleStreamOptions> = (selected, context, options) => {
     if (selected.api !== model.api || selected.id !== model.id || selected.provider !== model.provider ||

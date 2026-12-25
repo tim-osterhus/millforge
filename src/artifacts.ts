@@ -45,7 +45,7 @@ export class TraceWriter {
     if(this.closed)refuse('trace writer closed','IO_ERROR');
     const elapsed=Math.max(this.last,performance.now()-this.started);
     const capture=this.boundary.capture;
-    const schema=capture.schema==='millforge-capture/v7'?'millforge-trace/v7':capture.schema==='millforge-capture/v6'?'millforge-trace/v6':capture.schema==='millforge-capture/v5'?'millforge-trace/v5':capture.schema==='millforge-capture/v4'?'millforge-trace/v4':capture.schema==='millforge-capture/v3'?'millforge-trace/v3':'millforge-trace/v2';
+    const schema=capture.schema==='millforge-capture/v8'?'millforge-trace/v8':capture.schema==='millforge-capture/v7'?'millforge-trace/v7':capture.schema==='millforge-capture/v6'?'millforge-trace/v6':capture.schema==='millforge-capture/v5'?'millforge-trace/v5':capture.schema==='millforge-capture/v4'?'millforge-trace/v4':capture.schema==='millforge-capture/v3'?'millforge-trace/v3':'millforge-trace/v2';
     const value=validateTrace({schema,request_id:this.boundary.request.request_id,sequence:this.sequence+1,elapsed_ms:elapsed,kind,payload},{...this.boundary.profile.profile,limits:capture.limits},this.boundary.request,capture);
     const data=Buffer.from(JSON.stringify(value)+'\n'),reserve=(['terminal','closure','cancel','limit'].includes(kind)?0:16384)+extraReserve;
     if(withinReserve!==undefined){

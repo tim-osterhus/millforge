@@ -8,6 +8,7 @@ import {createInterface} from 'node:readline/promises';
 import type {AuthInteraction,Credential,CredentialStore,OAuthCredential,Provider,AuthResult} from '@earendil-works/pi-ai';
 import {type Obj,MillforgeError,bytes,canonical,exact,parseJson,refuse} from './contracts.js';
 import {publicError,regularFile,writeExclusive} from './profile.js';
+import {admitRuntime,defaultOnly,recheckRuntime,type RuntimeAdmission} from './runtime-admission.js';
 
 export const oauthProvider='openai';
 export const oauthBase='https://api.openai.com/v1';
@@ -143,19 +144,20 @@ export async function executeAuth(input:AuthExecution,interaction:AuthInteractio
 /** Keep auth work outside the finite invocation worker; cancellation never kills critical persistence. */
 export async function runAuthCommand(options:AuthOptions):Promise<number>{
   if(options.provider!==oauthProvider)refuse('only the selected OpenAI OAuth provider is admitted','UNSUPPORTED_BINDING');
+  const runtime=await admitRuntime(defaultOnly('oauth'),options.env);
   const home=authHome(options.authHome,options.env);await ownedAuthHome(home,options.command==='login');
   const dir=await fs.mkdtemp(path.join(home,'.command-'));await fs.chmod(dir,0o700);await fs.mkdir(path.join(dir,'pi'),{mode:0o700});await fs.mkdir(path.join(dir,'tmp'),{mode:0o700});
   const env={...ownedEnvironment(dir,options.env,true),MILLFORGE_AUTH_WORKER:'1'};
   const child=fork(new URL('./auth.js',import.meta.url),[],{env,stdio:['inherit','inherit','inherit','ipc'],execArgv:[]});
   const cancel=():void=>{if(child.connected)child.send({cancel:true},()=>{});};process.on('SIGINT',cancel);process.on('SIGTERM',cancel);
-  try{return await new Promise<number>((resolve,reject)=>{child.once('error',reject);child.on('message',(message:{ready?:boolean})=>{if(message.ready)child.send({home,command:options.command,...(options.receipt?{receipt:path.resolve(options.receipt)}:{}),...(options.minValiditySeconds===undefined?{}:{minValiditySeconds:options.minValiditySeconds})});});child.once('exit',code=>resolve(code??2));});}
+  try{return await new Promise<number>((resolve,reject)=>{child.once('error',reject);child.on('message',(message:{ready?:boolean})=>{if(message.ready)child.send({home,command:options.command,runtime,...(options.receipt?{receipt:path.resolve(options.receipt)}:{}),...(options.minValiditySeconds===undefined?{}:{minValiditySeconds:options.minValiditySeconds})});});child.once('exit',code=>resolve(code??2));});}
   finally{process.off('SIGINT',cancel);process.off('SIGTERM',cancel);await fs.rm(dir,{recursive:true,force:true});}
 }
 if(process.env.MILLFORGE_AUTH_WORKER==='1'&&process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   let cancelled=false,running=false;const promptAbort=new AbortController();
   const cancel=():void=>{cancelled=true;promptAbort.abort();};process.on('SIGINT',cancel);process.on('SIGTERM',cancel);
-  process.on('message',(input:AuthExecution|{cancel:true})=>{if('cancel'in input){cancel();return;}if(running)return;running=true;
+  process.on('message',(input:AuthExecution&{runtime:RuntimeAdmission}|{cancel:true})=>{if('cancel'in input){cancel();return;}if(running)return;running=true;
     const interaction:AuthInteraction={notify:event=>{if(event.type==='auth_url')process.stderr.write(event.url+'\n'+(event.instructions??'')+'\n');else if(event.type==='info'||event.type==='progress')process.stderr.write(event.message+'\n');},prompt:async prompt=>{const rl=createInterface({input:process.stdin,output:process.stderr,terminal:process.stdin.isTTY});try{return await rl.question(prompt.message+' ',{signal:AbortSignal.any([promptAbort.signal,...(prompt.signal?[prompt.signal]:[])])});}finally{rl.close();}}};
-    void executeAuth(input,interaction,()=>cancelled).then(receipt=>{process.stdout.write(JSON.stringify(receipt)+'\n');process.exitCode=receipt.status==='completed'?0:receipt.status==='cancelled'?130:2;process.disconnect?.();},()=>{process.stderr.write(JSON.stringify({code:'AUTH_UNAVAILABLE',message:'owned OAuth command failed'})+'\n');process.exitCode=2;process.disconnect?.();});
+    void (async()=>{recheckRuntime(input.runtime);return executeAuth(input,interaction,()=>cancelled);})().then(receipt=>{process.stdout.write(JSON.stringify(receipt)+'\n');process.exitCode=receipt.status==='completed'?0:receipt.status==='cancelled'?130:2;process.disconnect?.();},()=>{process.stderr.write(JSON.stringify({code:'AUTH_UNAVAILABLE',message:'owned OAuth command failed'})+'\n');process.exitCode=2;process.disconnect?.();});
   });process.send?.({ready:true});
 }

@@ -1,6 +1,6 @@
 /** Selected public Pi AI bindings. No provider discovery, private resolver or persisted raw payload. */
 import type {Api,AssistantMessage,AssistantMessageEventStream,Context,Model,Provider,SimpleStreamOptions,StreamFunction,TranscriptContext} from '@earendil-works/pi-ai';
-import {type Capture,type Json,type Limits,type Obj,type Profile,type ProfileV1,type ProfileV2,type ProfileV3,type ProfileV4,type ProfileV5,type ThinkingLevel,type Usage,type UsageV3,currentRuntimeGuards,MillforgeError,bytes,canonical,exact,integer,limitKeys,object,parseJson,refuse,sourcePin,validateLimits,validateProfile} from './contracts.js';
+import {type Capture,type Json,type Limits,type Obj,type Profile,type ProfileV1,type ProfileV2,type ProfileV3,type ProfileV4,type ProfileV5,type ProfileV7,type ThinkingLevel,type Usage,type UsageV3,currentRuntimeGuards,MillforgeError,bytes,canonical,exact,integer,limitKeys,object,parseJson,refuse,sourcePin,validateLimits,validateProfile} from './contracts.js';
 import type {PythonActionObserver} from './python-r1-host.js';
 import {requestQuery,type ProfileV6} from './contracts-v7.js';
 import {QueryLedger,digest,joinAttempt,type QueryAttempt,type QueryReservation,type ChildObservation,type ChildProblem,type QueryStop} from './python-query-runtime.js';
@@ -11,10 +11,13 @@ import {findPackageJSON} from 'node:module';
 import {dirname,join} from 'node:path';
 
 export interface BindingOptions {
-  profile:Profile;limits:Limits;signal:AbortSignal;deadline:number;
+  /** A portable profile arrives in its ordinary v2 form. */
+  profile:Exclude<Profile,ProfileV7>;limits:Limits;signal:AbortSignal;deadline:number;
   onTrace:(kind:string,payload:Obj)=>void;onPartial?:(text:string)=>void;
   credential?:string;fetch?:typeof globalThis.fetch;authHome?:string;profileDigest?:string;getCredential?:()=>Promise<string|undefined>;
   queryRootAllowed?:()=>boolean;
+  /** Source commit of the admitted Pi packages. */
+  sourceCommit?:string;
   pythonObserver?:Pick<PythonActionObserver,'begin'|'observe'|'complete'>;
 }
 export interface BindingCompletion {message:AssistantMessage;text:string;usage:Usage|null}
@@ -65,6 +68,7 @@ export function codemodeDeclaration(value:unknown,api:string):Obj{
 
 export async function createBinding(options:BindingOptions):Promise<Binding>{
   const selected=validateProfile(structuredClone(options.profile));
+  if(selected.schema==='millforge-profile/v7')return refuse('portable profiles bind through their ordinary form');
   if(selected.schema!=='millforge-profile/v1')return createSuccessorBinding({...options,profile:selected});
   return createLegacyBinding({...options,profile:selected});
 }
@@ -81,7 +85,7 @@ async function createLegacyBinding(options:BindingOptions&{profile:ProfileV1}):P
   // Both pinned SDK clients use baseURL + resource path, then URL.toString().
   const requestUrl=new URL(profile.model.base_url+(profile.model.base_url.endsWith('/')?suffix.slice(1):suffix)).href;
   const model={id:profile.model.id,name:profile.model.id,api:profile.model.api,provider:providerId,baseUrl:profile.model.base_url,input:['text'],cost:{input:0,output:0,cacheRead:0,cacheWrite:0},reasoning:false,contextWindow:profile.model.context_tokens,maxTokens:profile.model.max_output_tokens,compat:structuredClone(profile.model.compat)} as Model<Api>;
-  const binding:Capture['binding']={api:model.api,version:profile.runtime.binding_version,provider_id:providerId,model_id:model.id,base_url:model.baseUrl,request_url:requestUrl,source_pin:sourcePin,compat:{authored_overrides:structuredClone(profile.model.compat),internal_resolution:'unknown'},requested_options:{...profile.sampling,thinking:'off',max_retries:0}};
+  const binding:Capture['binding']={api:model.api,version:profile.runtime.binding_version,provider_id:providerId,model_id:model.id,base_url:model.baseUrl,request_url:requestUrl,source_pin:options.sourceCommit??sourcePin,compat:{authored_overrides:structuredClone(profile.model.compat),internal_resolution:'unknown'},requested_options:{...profile.sampling,thinking:'off',max_retries:0}};
   const abort=new AbortController();let fault:MillforgeError|undefined,attempts=0,httpCount=0,active=false,returned=false,partialBytes=0,retainedBytes=0;
   const usages:Usage[]=[];
   const redact=(value:string):string=>options.credential?value.split(options.credential).join('[redacted]'):value;
@@ -246,7 +250,7 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
   else if(profile.model.auth.kind==='none'&&credential!==undefined)refuse('unexpected credential for keyless profile','AUTH_UNAVAILABLE');
   const requestUrl=profile.model.base_url.replace(/\/$/,'')+(profile.model.api==='openai-responses'?'/responses':profile.model.api==='openai-completions'?'/chat/completions':'/v1/messages?beta=true');
   const selected:Obj={};for(const key of ['name','input','cost','reasoning','thinkingLevelMap','contextWindow','maxTokens','promptCache','inputLimits','samplingParams','samplingParamsByThinkingLevel'])selected[key]=(key==='cost'&&overrides.cost===null?null:(model as unknown as Obj)[key])??null;
-  const binding:Capture['binding']={api:model.api,version:2,provider_id:model.provider,model_id:model.id,base_url:model.baseUrl,request_url:requestUrl,source_pin:sourcePin,model_metadata:{source:{kind:profile.model.metadata.source,source_pin:sourcePin,catalog_sha256:catalogHash,profile_digest:options.profileDigest??null},authored_overrides:overrides,selected},compat:{catalog_values:catalogCompat,authored_overrides:structuredClone(profile.model.compat),internal_resolution:'unknown'},auth:lease?.descriptor??{kind:profile.model.auth.kind,provider_id:model.provider,reference:profile.model.auth.kind==='env'?profile.model.auth.name:null,lease:null},requested_options:{...profile.sampling,max_output_tokens:profile.model.max_output_tokens,thinking:profile.reasoning??null,cache_retention:profile.cache?.retention??null,max_retries:0},resolved_options:{thinking,thinking_source:profile.reasoning===undefined?'pi_default':'profile',mapped_effort:mapped,cache_retention:cache,cache_source:profile.cache===undefined?'pi_default':'profile'}};
+  const binding:Capture['binding']={api:model.api,version:2,provider_id:model.provider,model_id:model.id,base_url:model.baseUrl,request_url:requestUrl,source_pin:options.sourceCommit??sourcePin,model_metadata:{source:{kind:profile.model.metadata.source,source_pin:options.sourceCommit??sourcePin,catalog_sha256:catalogHash,profile_digest:options.profileDigest??null},authored_overrides:overrides,selected},compat:{catalog_values:catalogCompat,authored_overrides:structuredClone(profile.model.compat),internal_resolution:'unknown'},auth:lease?.descriptor??{kind:profile.model.auth.kind,provider_id:model.provider,reference:profile.model.auth.kind==='env'?profile.model.auth.name:null,lease:null},requested_options:{...profile.sampling,max_output_tokens:profile.model.max_output_tokens,thinking:profile.reasoning??null,cache_retention:profile.cache?.retention??null,max_retries:0},resolved_options:{thinking,thinking_source:profile.reasoning===undefined?'pi_default':'profile',mapped_effort:mapped,cache_retention:cache,cache_source:profile.cache===undefined?'pi_default':'profile'}};
   let fault:MillforgeError|undefined,attempts=0,httpCount=0,active=false,returned=false,partialBytes=0,lastFinal='';
   const abort=new AbortController(),usages:UsageV3[]=[];
   const scrub=(v:string):string=>{for(const secret of [credential,lease?.credential.refresh].filter((x):x is string=>!!x).sort((a,b)=>b.length-a.length))v=v.split(secret).join('[redacted]');return v;};

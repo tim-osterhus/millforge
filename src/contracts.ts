@@ -9,12 +9,17 @@ import {validateProfileV5,validateCaptureV6,validateTraceV6,validateResultV6,val
 export {type ProfileV5,type CaptureV6,type TraceV6,type ResultV6} from './contracts-v6.js';
 import {validateProfileV6,validateCaptureV7,validateTraceV7,validateResultV7,type ProfileV6,type CaptureV7,type PythonQueryCapture,type requestQuery} from './contracts-v7.js';
 export {type ProfileV6,type CaptureV7,type ResultV7,type TraceV7} from './contracts-v7.js';
+import {validateProfileV7,validateCaptureV8,validateTraceV8,validateResultV8,type ProfileV7,type CaptureV8,type RuntimeEvidence} from './contracts-v8.js';
+export {type ProfileV7,type CaptureV8,type ResultV8,type TraceV8,type RuntimeEvidence} from './contracts-v8.js';
 /** Pure versioned data contracts. This module never loads Pi, credentials or host resources. */
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Obj = { [key: string]: Json };
 export type Mode = 'generate' | 'agent';
 export const codes = ['INVALID_INPUT','UNSUPPORTED_VERSION','UNSUPPORTED_CAPABILITY','UNSUPPORTED_BINDING','PROFILE_CHANGED','AUTH_UNAVAILABLE','PROVIDER_ERROR','INVALID_FINISH','INVALID_TERMINAL','TOOL_ERROR','CONTEXT_LIMIT','OUTPUT_LIMIT','TRACE_LIMIT','LIMIT_EXHAUSTED','CANCELLED','TIMEOUT','CLOSURE_UNCERTAIN','IO_ERROR','INCOMPATIBLE_ROUTE'] as const;
-export type Code = typeof codes[number] | 'OPTIMIZER_UNAVAILABLE';
+/** Launch refusals for the installed SDK. No run exists yet, so saved records never carry them. */
+export const runtimeCodes = ['RUNTIME_UNAPPROVED','RUNTIME_DRIFT','CATALOG_DRIFT'] as const;
+export type RecordCode = typeof codes[number];
+export type Code = RecordCode | typeof runtimeCodes[number] | 'OPTIMIZER_UNAVAILABLE';
 export class MillforgeError extends Error {
   constructor(public readonly code: Code, message: string) { super(message); this.name = 'MillforgeError'; }
 }
@@ -101,9 +106,9 @@ export interface ProfileV1 {
   capabilities: {extensions:Json[];packages:Json[]}; limits: Limits;
   terminal: {format:'text'|'json-object';required_keys:string[];outcome_key:string|null;outcomes:string[]}; description?: string;
 }
-export type Profile = ProfileV1 | ProfileV2 | ProfileV3 | ProfileV4 | ProfileV5 | ProfileV6;
+export type Profile = ProfileV1 | ProfileV2 | ProfileV3 | ProfileV4 | ProfileV5 | ProfileV6 | ProfileV7;
 export function validateLimits(value: unknown, mode: Mode, schema?:string): Limits {
-  if(schema==='millforge-profile/v2'||schema==='millforge-profile/v3'||schema==='millforge-profile/v4'||schema==='millforge-profile/v5'||schema==='millforge-profile/v6')return validateLimitsV2(value,mode);
+  if(schema==='millforge-profile/v2'||schema==='millforge-profile/v3'||schema==='millforge-profile/v4'||schema==='millforge-profile/v5'||schema==='millforge-profile/v6'||schema==='millforge-profile/v7')return validateLimitsV2(value,mode);
   const obj=exact(value,limitKeys,[],'limits');
   const max: Limits={model_requests:mode==='generate'?1:64,tool_calls:mode==='generate'?0:256,elapsed_seconds:1800,model_timeout_seconds:1800,tool_timeout_seconds:1800,input_bytes:1048576,context_bytes:2097152,output_bytes:262144,tool_output_bytes:262144,trace_bytes:8388608};
   for (const key of limitKeys) integer(obj[key],key==='tool_calls'?0:1,max[key],key);
@@ -128,6 +133,7 @@ function requestEndpoint(value:unknown,api:string):string{
 }
 function credential(value: unknown): string|null { if (value===null) return null; const v=text(value,256,'credential environment name',false); if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(v)) refuse('credential must be an environment variable reference'); return v; }
 export function validateProfile(value: unknown): Profile {
+  if(object(value).schema==='millforge-profile/v7')return validateProfileV7(value);
   if(object(value).schema==='millforge-profile/v6')return validateProfileV6(value);
   if(object(value).schema==='millforge-profile/v5')return validateProfileV5(value);
   if(object(value).schema==='millforge-profile/v4')return validateProfileV4(value);
@@ -171,10 +177,12 @@ export function tightenLimits(profile: Profile, value: unknown): Limits {
 }
 export interface Resource extends Asset {size:number}
 export interface Capture {
-  schema:'millforge-capture/v1'|'millforge-capture/v2'|'millforge-capture/v3'|'millforge-capture/v4'|'millforge-capture/v5'|'millforge-capture/v6'|'millforge-capture/v7';request_id:string;profile_digest:string;limits:Limits;cwd:string|null;resources:Resource[];system_prompt:string;tool_names:string[];tool_schemas:{name:string;sha256:string}[];binding:Obj;credential_env?:string|null;runtime_guards?:Obj;declared_tools?:{name:string;description_sha256:string}[];callable_tool_names?:string[];capability?:Obj;python?:PythonCapture|PythonContextCapture|PythonQueryCapture;request_query?:typeof requestQuery;request_context?:RequestContext;versions:{millforge:string;pi:string;node:string;platform:string};external_tools:Obj[];
+  schema:'millforge-capture/v1'|'millforge-capture/v2'|'millforge-capture/v3'|'millforge-capture/v4'|'millforge-capture/v5'|'millforge-capture/v6'|'millforge-capture/v7'|'millforge-capture/v8';request_id:string;profile_digest:string;limits:Limits;cwd:string|null;resources:Resource[];system_prompt:string;tool_names:string[];tool_schemas:{name:string;sha256:string}[];binding:Obj;credential_env?:string|null;runtime_guards?:Obj;declared_tools?:{name:string;description_sha256:string}[];callable_tool_names?:string[];capability?:Obj;python?:PythonCapture|PythonContextCapture|PythonQueryCapture;request_query?:typeof requestQuery;request_context?:RequestContext;runtime?:RuntimeEvidence;versions:{millforge:string;pi:string;node:string;platform:string};external_tools:Obj[];
 }
 export const sourcePin='4a080252f06caf63a525d7873c5d94d3c23887e0';
 export function validateCapture(value: unknown, profile: Profile, request: Request, profileDigest: string): Capture {
+  if(profile.schema==='millforge-profile/v7')return validateCaptureV8(value,profile,request,profileDigest);
+  if(object(value).schema==='millforge-capture/v8')refuse('record/profile family mismatch','UNSUPPORTED_VERSION');
   if(profile.schema==='millforge-profile/v6')return validateCaptureV7(value,profile,request,profileDigest);
   if(object(value).schema==='millforge-capture/v7')refuse('record/profile family mismatch','UNSUPPORTED_VERSION');
   if(profile.schema==='millforge-profile/v5')return validateCaptureV6(value,profile,request,profileDigest);
@@ -248,7 +256,7 @@ export function validateClosure(value: unknown, completed=false): Closure {
 }
 export interface Artifact {path:string;size:number;sha256:string;media_type:string}
 export interface Result {
-  schema:'millforge-result/v1'|'millforge-result/v2'|'millforge-result/v3'|'millforge-result/v4'|'millforge-result/v5'|'millforge-result/v6'|'millforge-result/v7';request_id:string;profile_id:string;profile_digest:string;mode:Mode;status:Status;domain_outcome:string|null;output:Json;diagnostic:{code:typeof codes[number];message:string}|null;counts:Obj;timing:Obj;closure:Closure;artifacts:Artifact[];
+  schema:'millforge-result/v1'|'millforge-result/v2'|'millforge-result/v3'|'millforge-result/v4'|'millforge-result/v5'|'millforge-result/v6'|'millforge-result/v7'|'millforge-result/v8';request_id:string;profile_id:string;profile_digest:string;mode:Mode;status:Status;domain_outcome:string|null;output:Json;diagnostic:{code:typeof codes[number];message:string}|null;counts:Obj;timing:Obj;closure:Closure;artifacts:Artifact[];
 }
 export function validateTerminal(value: Json, profile: Profile): string|null {
   const t=profile.terminal;
@@ -259,6 +267,11 @@ export function validateTerminal(value: Json, profile: Profile): string|null {
 }
 function timestamp(value: unknown): number { const v=text(value,64,'timestamp',false);if(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(v)||!Number.isFinite(Date.parse(v)))refuse('RFC3339 UTC timestamp required');return Date.parse(v); }
 export function validateResult(value: unknown, profile: Profile, request: Request, capture: Capture): Result {
+  if(profile.schema==='millforge-profile/v7'){
+    if(capture.schema!=='millforge-capture/v8')refuse('record/profile family mismatch','UNSUPPORTED_VERSION');
+    return validateResultV8(value,profile,request,capture as CaptureV8);
+  }
+  if(capture.schema==='millforge-capture/v8'||object(value).schema==='millforge-result/v8')refuse('record/profile family mismatch','UNSUPPORTED_VERSION');
   if(profile.schema==='millforge-profile/v6'){
     if(capture.schema!=='millforge-capture/v7')refuse('record/profile family mismatch','UNSUPPORTED_VERSION');
     return validateResultV7(value,profile,request,capture as CaptureV7);
@@ -288,8 +301,13 @@ export function validateResult(value: unknown, profile: Profile, request: Reques
   const artifacts=list(r.artifacts,1024);let previous='';for(const entry of artifacts){const a=exact(entry,['path','size','sha256','media_type']);const path=relative(a.path);if(path==='result.json'||path<=previous)refuse('artifact list must be unique, sorted and exclude result');previous=path;integer(a.size);digest(a.sha256);if(!/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(text(a.media_type,128)))refuse('invalid media type');}
   return r as unknown as Result;
 }
-export interface Trace {schema:'millforge-trace/v1'|'millforge-trace/v2'|'millforge-trace/v3'|'millforge-trace/v4'|'millforge-trace/v5'|'millforge-trace/v6'|'millforge-trace/v7';request_id:string;sequence:number;elapsed_ms:number;kind:string;payload:Obj}
+export interface Trace {schema:'millforge-trace/v1'|'millforge-trace/v2'|'millforge-trace/v3'|'millforge-trace/v4'|'millforge-trace/v5'|'millforge-trace/v6'|'millforge-trace/v7'|'millforge-trace/v8';request_id:string;sequence:number;elapsed_ms:number;kind:string;payload:Obj}
 export function validateTrace(value: unknown, profile: Profile, request: Request, capture?:Capture): Trace {
+  if(profile.schema==='millforge-profile/v7'){
+    if(capture?.schema!=='millforge-capture/v8')refuse('record/profile family mismatch','UNSUPPORTED_VERSION');
+    return validateTraceV8(value,profile,request,capture as CaptureV8);
+  }
+  if(capture?.schema==='millforge-capture/v8'||object(value).schema==='millforge-trace/v8')refuse('record/profile family mismatch','UNSUPPORTED_VERSION');
   if(profile.schema==='millforge-profile/v6'){
     if(capture?.schema!=='millforge-capture/v7')refuse('record/profile family mismatch','UNSUPPORTED_VERSION');
     return validateTraceV7(value,profile,request,capture as CaptureV7);

@@ -3,16 +3,17 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {fork,type ChildProcess} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
-import {type Closure,type Obj,type Request,type Result,MillforgeError,codes,choice,parseJson,refuse,tightenLimits,validateRequest} from './contracts.js';
+import {type Closure,type Obj,type Request,type Result,MillforgeError,codes,runtimeCodes,choice,parseJson,refuse,tightenLimits,validateRequest} from './contracts.js';
 import {loadProfile,regularFile,resolveProfile,hash,publicError,type SelectionEnv} from './profile.js';
 import {artifactManifest,publishResult,requiredArtifacts} from './artifacts.js';
 import {authHome,ownedEnvironment} from './auth.js';
 import {queryBridgeProtocol} from './contracts-v7.js';
 import {contextBridgeProtocol} from './contracts-v6.js';
 import {loadPythonAdmission} from './python-r1-host.js';
+import {admitRuntime,runtimeNeed,type RuntimeAdmission} from './runtime-admission.js';
 export interface ExternalTool extends Obj {name:string;path:string;sha256:string;size:number;stat:Obj}
 export interface RunOptions {profile?:string;request:string;outputDir:string;env:NodeJS.ProcessEnv;signal?:AbortSignal;authHome?:string}
-export interface WorkerInput {dir:string;profileDir:string;request:Request;credential?:string;authHome?:string;tools:ExternalTool[];deadlineNs:string;startedAt:string;python?:{manifest:string;sha256:string;scratch:string}}
+export interface WorkerInput {dir:string;profileDir:string;request:Request;credential?:string;authHome?:string;tools:ExternalTool[];deadlineNs:string;startedAt:string;runtime:RuntimeAdmission;python?:{manifest:string;sha256:string;scratch:string}}
 export interface WorkerReply {draft:Result;spills:string[]}
 export async function executableIdentity(name:string,searchPath:string):Promise<ExternalTool>{
   for(const location of searchPath.split(path.delimiter).filter(Boolean)){
@@ -45,6 +46,8 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   const profileDir=await resolveProfile(options.profile,options.env as SelectionEnv),loaded=await loadProfile(profileDir);
   const request=validateRequest(parseJson(await regularFile(options.request,32*1024*1024)),loaded.profile,loaded.digest),limits=tightenLimits(loaded.profile,request.limits);
   if(request.workspace!==null&&!((await fs.stat(request.workspace)).isDirectory()))refuse('workspace must be a directory');
+  // Nothing is created, and no credential is read, until the installed SDK is admitted.
+  const runtime=await admitRuntime(runtimeNeed(loaded.profile),options.env);
   const pythonProtocol=loaded.profile.schema==='millforge-profile/v6'?queryBridgeProtocol:
     loaded.profile.schema==='millforge-profile/v5'?contextBridgeProtocol:
     loaded.profile.schema==='millforge-profile/v4'?'inline/v1':undefined;
@@ -69,7 +72,7 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   const outer=setTimeout(()=>{failure=new MillforgeError('TIMEOUT','outer invocation deadline expired');killGroup(child,'SIGKILL');},Math.max(1,hardDeadline-performance.now()));
   try{
     await new Promise<void>((resolve,reject)=>{
-      child.on('message',(message:unknown)=>{const m=message as {ready?:boolean;credentialRequest?:boolean;reply?:WorkerReply;error?:{code:string}};if(m.ready){const input:WorkerInput={dir,profileDir,request,tools,deadlineNs:(startedNs+BigInt((limits.elapsed_seconds-5)*1e9)).toString(),startedAt,...(credential===undefined?{}:{credential}),...(selectedAuthHome?{authHome:selectedAuthHome}:{}),...(python?{python}:{})};child.send(input);}else if(m.credentialRequest){const selected=requested||credentialName===null?undefined:options.env[credentialName];child.send({credentialReply:true,...(selected===undefined?{}:{credential:selected})});}else if(m.reply)reply=m.reply;else if(m.error)failure=new MillforgeError(choice(m.error.code,codes),'worker refused before capture');});
+      child.on('message',(message:unknown)=>{const m=message as {ready?:boolean;credentialRequest?:boolean;reply?:WorkerReply;error?:{code:string;message?:string}};if(m.ready){const input:WorkerInput={dir,profileDir,request,tools,deadlineNs:(startedNs+BigInt((limits.elapsed_seconds-5)*1e9)).toString(),startedAt,runtime,...(credential===undefined?{}:{credential}),...(selectedAuthHome?{authHome:selectedAuthHome}:{}),...(python?{python}:{})};child.send(input);}else if(m.credentialRequest){const selected=requested||credentialName===null?undefined:options.env[credentialName];child.send({credentialReply:true,...(selected===undefined?{}:{credential:selected})});}else if(m.reply)reply=m.reply;else if(m.error){const code=choice(m.error.code,[...codes,...runtimeCodes]);failure=new MillforgeError(code,(runtimeCodes as readonly string[]).includes(code)&&m.error.message?m.error.message:'worker refused before capture');}});
       child.once('error',reject);child.once('exit',(code)=>{if(code!==0&&!failure)failure=new MillforgeError('CLOSURE_UNCERTAIN','worker exited without normal closure');resolve();});
     });
   }catch(error){

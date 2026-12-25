@@ -13,9 +13,10 @@ export interface InteractiveInput {
   root: string;
   loaded: LoadedProfile;
   credential?: string;
+  trialOrigin?: string;
 }
 
-async function runInteractive({root, loaded, credential}: InteractiveInput): Promise<void> {
+async function runInteractive({root, loaded, credential, trialOrigin}: InteractiveInput): Promise<void> {
   const profile = loaded.profile;
   if ((profile.schema !== 'millforge-profile/v1' && profile.schema !== 'millforge-profile/v2') ||
       profile.mode !== 'agent' ||
@@ -42,7 +43,7 @@ async function runInteractive({root, loaded, credential}: InteractiveInput): Pro
     'app.session.resume': [], 'app.session.fork': [],
   }), {flag: 'wx', mode: 0o600});
 
-  const {runtime, model, thinking} = await createInteractiveModel(profile, credential);
+  const {runtime, model, thinking} = await createInteractiveModel(profile, credential, trialOrigin);
   const settings = SettingsManager.inMemory({
     tuiMode: 'regular',
     cacheWarming: 'off', retry: {enabled: false, maxRetries: 0, provider: {maxRetries: 0}},

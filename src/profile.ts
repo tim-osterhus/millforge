@@ -50,10 +50,10 @@ async function atomicReplace(file:string,data:Uint8Array|string):Promise<void>{
   const temp=file+'.tmp-'+randomUUID();
   try{await writeExclusive(temp,data);await fs.rename(temp,file);}catch(error){await removeTemp(temp);throw error;}
 }
-async function copyLoaded(loaded:LoadedProfile,dest:string,raw=loaded.raw):Promise<void>{
+export async function copyLoaded(loaded:LoadedProfile,dest:string,raw=loaded.raw):Promise<void>{
   await fs.mkdir(dest,{mode:0o700});try{for(const [rel,data]of loaded.assets){const file=path.join(dest,rel);await fs.mkdir(path.dirname(file),{recursive:true,mode:0o700});await writeExclusive(file,data);}await writeExclusive(path.join(dest,'profile.json'),raw);}catch(error){throw error;} // Partial owned destinations are preserved for diagnosis.
 }
-async function safeActiveTree(root:string):Promise<void>{
+export async function safeActiveTree(root:string):Promise<void>{
   const visit=async(dir:string):Promise<void>=>{for(const name of await fs.readdir(dir)){if(dir===root&&(name==='.history'||name==='.millforge-write.lock'))continue;const file=path.join(dir,name);const st=await fs.lstat(file);if(st.isSymbolicLink())refuse('symlinks refused on import/export');if(st.isDirectory())await visit(file);else if(!st.isFile()||(st.mode&0o111))refuse('special or executable files refused on import/export');}};await visit(root);
 }
 export async function createProfile(dest:string,manifest:string):Promise<LoadedProfile>{
