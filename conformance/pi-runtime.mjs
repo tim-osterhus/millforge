@@ -97,6 +97,7 @@ function ownedFiles(project, names) {
       assert.ok(lstatSync(path.join(project, file)).isSymbolicLink() && !target.startsWith('..'), `${file} is not a link into this project`);
       continue;
     }
+    assert.ok(lstatSync(path.join(project, file)).isFile(), `${file} is not a regular file`);
     let owner = path.posix.dirname(file);
     while (owner !== '.' && !owned.has(owner)) owner = path.posix.dirname(owner);
     assert.ok(owner !== '.', `${file} does not belong to a locked package`);
@@ -489,9 +490,11 @@ async function terminalSession(host, peer, prepared) {
   const command = `cd ${quote(prepared.workspace)}; stty rows 32 cols 100; stty -g > ${note('before')}; ` +
     `${quote(process.execPath)} ${quote(host.cli)} tui --profile ${quote(prepared.args[2])}; echo $? > ${note('exit')}; stty -g > ${note('after')}`;
   const args = process.platform === 'darwin' ? ['-q', '/dev/null', '/bin/sh', '-c', command] : ['-qefc', command, '/dev/null'];
-  const child = spawn(script, args, {cwd: host.root, env: host.env(peer.origin), stdio: ['pipe', 'pipe', 'pipe']});
+  // Node's own pipe is a socket, which macOS `script` rejects as standard input. `cat` provides a plain one.
+  const child = spawn('/bin/sh', ['-c', 'cat | "$@"', 'sh', script, ...args], {cwd: host.root, env: host.env(peer.origin), detached: true, stdio: ['pipe', 'pipe', 'pipe']});
   let screen = '';
-  child.stdout.on('data', data => { screen += data; });
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { screen += data; });
+  child.stdin.on('error', () => {}); // The session can end first. The checks below report that.
   const done = new Promise(resolve => child.once('close', resolve));
   try {
     await until(() => screen.includes('in-memory session'), 'the TUI to start');
@@ -503,9 +506,10 @@ async function terminalSession(host, peer, prepared) {
     await until(() => peer.disconnected() === 1, 'Escape to stop the request');
     child.stdin.write('/quit\r');
     await until(() => existsSync(inWorkspace(prepared, 'after')), 'the TUI to exit');
+    child.stdin.end();
     await done;
   } catch (error) { throw new Error(`${error.message}: ${screen.replace(/[^\x20-\x7e]+/g, ' ').slice(-400)}`); }
-  finally { child.kill('SIGKILL'); }
+  finally { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Every process has already exited. */ } }
   const read = name => readFileSync(inWorkspace(prepared, name), 'utf8');
   assert.equal(read('exit').trim(), '0');
   assert.equal(read('after'), read('before'), 'terminal settings were not restored');
