@@ -270,6 +270,19 @@ describe('a campaign in the terminal UI', () => {
     expect(seen.notes.at(-1)).toMatch(/only from the command line/);
   });
 
+  it('names the extensions of a profile before it is chosen, and a session profile that has changed', async () => {
+    const seen = await fixture();
+    seen.replies.show = () => ok({profile: {...seen.profile, schema: 'millforge-profile/v8', capabilities: {extensions: ['pi-tool-search/v1'], packages: []}, tool_search: {deferred: ['bash']}}});
+    seen.answers.push([/Tools: read\nExtension: pi-tool-search\/v1 \{"deferred":\["bash"\]\}\nThe terminal UI cannot open this profile/, 'Back']);
+    await seen.campaigns.select(seen.root);
+    await save(path.join(seen.root, 'campaign.json'), {...seen.campaign, library: null, baseline: {profile_path: 'own'}});
+    await save(path.join(seen.root, 'own/profile.json'), {...seen.profile, profile_id: 'own'});
+    await save(path.join(seen.dir, 'profiles/baseline/profile.json'), {...seen.profile, revision: 2});
+    seen.answers.push([/bounded campaign/, 'Prepare a campaign'], [/Campaign file/, 'campaign.json'], [/Which profile/, 'The one of this session: features r2, changed since the session opened'], [/other than valves/, null]);
+    await seen.campaigns.menu('');
+    expect(seen.answers).toEqual([]);
+  });
+
   it('explains a missing or different optimizer and accepts the path of another one', async () => {
     const seen = await fixture(), inspect = seen.replies.inspect!;
     seen.replies.inspect = args => args['optimizer-bin'] === '/opt/right' ? inspect(args) : args['optimizer-bin'] ? failed('OPTIMIZER_INCOMPATIBLE', 'optional optimizer protocol is incompatible') : failed('OPTIMIZER_UNAVAILABLE', 'missing');

@@ -11,7 +11,7 @@ Millforge is an independent Node/Pi product. Its current source and usage are de
 
 ## Selected capability work
 
-- **Curated Codemode:** Millforge supports optional profile v3 and capture/trace/result v4 through public Pi 1.4.0. Offline fixtures exercise actual Pi and QuickJS, fixed `models:false`, native-only nested calls, shared budgets, deadlines and joins. Controls use host abort and pinned VM/output constants, with post-run spill accounting. They do not promise hard process or peak-disk quotas. Native Codemode routes and performance require separate qualification. `tool_search` remains deferred.
+- **Curated Codemode:** Millforge supports optional profile v3 and capture/trace/result v4 through public Pi 1.4.0. Offline fixtures exercise actual Pi and QuickJS, fixed `models:false`, native-only nested calls, shared budgets, deadlines and joins. Controls use host abort and pinned VM/output constants, with post-run spill accounting. They do not promise hard process or peak-disk quotas. Native Codemode routes and performance require separate qualification. Codemode has no `tool_search`; ordinary profiles can select it with profile v8.
 - **Harness² O3-C2:** bounded offline Linux evidence covers test-scope Codemode dispatch and task-specific assessment and adoption.
 - **Harness² O3-C3:** a protected public-CLI scripted baseline passed on Debian 13 in an isolated Hyper-V guest. Each new deployment requires its own protection measurements and operator authority.
 - **M5-R1:** the optional sidecar runs one Python kernel per invocation while Pi owns the agent session. The installed proof covers the admitted Linux x86-64 environment and scripted loopback route.

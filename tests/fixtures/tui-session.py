@@ -105,6 +105,7 @@ def run(cli, project, root, origin):
         terminal.command("/millforge profile", f'Profile directory "{first}"')
         version = re.search(rf"Pi (\S+) {re.escape(installed)}", terminal.text())[1]
         terminal.see(f"first r1 · Pi {version}")
+        assert re.search(rf'{re.escape(installed)} "/\S+/node_modules/@earendil-works/pi-coding-agent"', terminal.text()), "the installation is not named"
         ask(terminal, 1)
         terminal.command("hold", "PARTIAL_ANSWER")
         terminal.escape()

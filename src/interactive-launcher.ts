@@ -1,7 +1,8 @@
 import {fork, spawnSync} from 'node:child_process';
-import {mkdtemp, rm} from 'node:fs/promises';
+import {mkdtemp, realpath, rm} from 'node:fs/promises';
+import {findPackageJSON} from 'node:module';
 import {constants, homedir, tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {refuse, type ProfileV1, type ProfileV2} from './contracts.js';
 import {loadProfile, resolveProfile, type SelectionEnv} from './profile.js';
@@ -95,8 +96,8 @@ export async function launchInteractive(
     };
     for (const signal of signals) process.on(signal, forward);
     try {
-      const {pi, state} = runtime.evidence;
-      const input: InteractiveInput = {root, loaded, pi: {version: pi.version, state, root: runtime.root}, home: homedir(), ...(credential === undefined ? {} : {credential}),
+      const {pi, state} = runtime.evidence, installed = await realpath(dirname(findPackageJSON('@earendil-works/pi-coding-agent', import.meta.url)!));
+      const input: InteractiveInput = {root, loaded, pi: {version: pi.version, state, root: installed}, home: homedir(), ...(credential === undefined ? {} : {credential}),
         ...(runtime.evidence.trial_origin ? {trialOrigin: runtime.evidence.trial_origin} : {})};
       const exit = await new Promise<{code: number | null; signal: NodeJS.Signals | null}>((resolve, reject) => {
         let failure: Error | undefined;

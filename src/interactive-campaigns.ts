@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import type {ExtensionUIContext} from '@earendil-works/pi-coding-agent';
 import {canonical, type Json, type Obj, object, parseJson} from './contracts.js';
+import {type ExtensionId, extensions} from './contracts-v9.js';
 import {type CommandResult, type Commands, unproven} from './operator-commands.js';
 import {hash, loadProfile, type LoadedProfile, regularFile, writeExclusive} from './profile.js';
 import {optimizerIdentity} from './versions.js';
@@ -187,7 +188,7 @@ export class Campaigns {
   /** The profile to improve. It must fit the route that the campaign file was written for. */
   private async choose(own: LoadedProfile, library: boolean): Promise<LoadedProfile | undefined> {
     const {ui} = this, {profileDir} = this.options, label = ({profile}: LoadedProfile): string => `${one(profile.profile_id)} r${profile.revision}`;
-    const session = await loadProfile(profileDir).catch(() => null), file = `The one of the campaign file: ${label(own)}`, here = session && session.digest !== own.digest && `The one of this session: ${label(session)}`, other = 'Another profile directory';
+    const session = await loadProfile(profileDir).catch(() => null), file = `The one of the campaign file: ${label(own)}`, here = session && session.digest !== own.digest && `The one of this session: ${label(session)}${session.digest === this.options.profileDigest ? '' : ', changed since the session opened'}`, other = 'Another profile directory';
     const choice = await ui.select('Which profile should the campaign improve?', [file, ...(here ? [here] : []), other, back]);
     if (choice === file) return own;
     let chosen = choice === here ? session : null;
@@ -444,7 +445,9 @@ export class Campaigns {
     if (!shown) return;
     const profile = object(shown.profile), model = object(profile.model), accept = 'Use it for new sessions';
     const terminal = ['millforge-profile/v1', 'millforge-profile/v2', 'millforge-profile/v7'].includes(text(profile.schema)) && profile.mode === 'agent' && object(model.auth ?? {}).kind !== 'oauth';
-    if (await ui.select(lines(`${one(profile.profile_id)} r${one(profile.revision)} in ${dir}`, `Model: ${one(model.id)} at ${one(model.base_url)}`, `Tools: ${(profile.tools as string[]).join(', ') || 'none'}`,
+    // An extension can add tools, so each is shown with its settings.
+    const added = (object(profile.capabilities).extensions as string[]).map(id => `Extension: ${one(id)} ${one(profile[extensions[id as ExtensionId]?.field ?? ''])}`);
+    if (await ui.select(lines(`${one(profile.profile_id)} r${one(profile.revision)} in ${dir}`, `Model: ${one(model.id)} at ${one(model.base_url)}`, `Tools: ${(profile.tools as string[]).join(', ') || 'none'}`, ...added,
       !terminal && 'The terminal UI cannot open this profile. It works with millforge run.', 'This session keeps its profile.'), [accept, back]) !== accept) return;
     const selected = await run('select');
     if (selected) ui.notify(lines(`New sessions use ${one(selected.path)}.`, 'This session keeps its profile. Leave it and run millforge to change.'), 'info');
