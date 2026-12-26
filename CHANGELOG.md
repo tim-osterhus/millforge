@@ -4,7 +4,7 @@
 
 - Name the reason when a terminal response has an unsupported outcome.
 - Add portable profile v7 and its v8 records. `profile convert` makes a v7 copy of a v2 profile. `profile recatalog` renews its catalog snapshot.
-- Check installed Pi files before loading them. Another Pi version can run ordinary profiles from a separate npm project after offline checks and an explicit selection. Pi 1.4.0 stays the default. No other version has been checked yet.
+- Check installed Pi files before loading them. Another Pi version can run ordinary profiles from a separate npm project after offline checks and an explicit selection. Pi 1.4.0 stays the default. Pi 1.11.0 passed these checks on Linux. It is not selected by default.
 - Refuse changed or unapproved installations with `RUNTIME_UNAPPROVED`, `RUNTIME_DRIFT` or `CATALOG_DRIFT`.
 - Save the real result when a tool times out, is cancelled or exceeds its output limit on macOS. These runs used to end as `CLOSURE_UNCERTAIN` without a result.
 - Save the result of a run that ended early while a stopped `find` search was still exiting. Such a run could end as `CLOSURE_UNCERTAIN` without a result.
