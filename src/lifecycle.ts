@@ -87,7 +87,9 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
     const wait=reviews?reviews.endedAt+2000-performance.now():0;
     if(reviews?.running)void reviews.settled().then(kill);else if(wait>0)killTimer=setTimeout(kill,wait);else signalGroup(child.pid,'SIGKILL');
   };
-  const stop=():void=>{if(requested)return;requested=true;cleanupDeadline=Math.min(cleanupDeadline,performance.now()+5000);if(child.connected)child.send({cancel:true},()=>{});reviews?.stop();termTimer=setTimeout(()=>signalGroup(child.pid,'SIGTERM'),1500);killTimer=setTimeout(kill,3500);};
+  // A signal after the worker has exited only marks the run as cancelled.
+  const stop=():void=>{if(requested)return;requested=true;if(exited)return;cleanupDeadline=Math.min(cleanupDeadline,performance.now()+5000);if(child.connected)child.send({cancel:true},()=>{});reviews?.stop();termTimer=setTimeout(()=>signalGroup(child.pid,'SIGTERM'),1500);killTimer=setTimeout(kill,3500);};
+  const release=():void=>{process.off('SIGINT',signalStop);process.off('SIGTERM',signalStop);options.signal?.removeEventListener('abort',signalStop);};
   const signalStop=():void=>stop();process.on('SIGINT',signalStop);process.on('SIGTERM',signalStop);options.signal?.addEventListener('abort',signalStop,{once:true});if(options.signal?.aborted)stop();
   const outer=setTimeout(()=>{failure=new MillforgeError('TIMEOUT','outer invocation deadline expired');signalGroup(child.pid,'SIGKILL');},Math.max(1,hardDeadline-performance.now()));
   try{
@@ -96,15 +98,19 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
       child.once('error',reject);child.once('exit',(code)=>{if(code!==0&&!failure)failure=new MillforgeError('CLOSURE_UNCERTAIN','worker exited without normal closure');resolve();});
     });
   }catch(error){
+    release();
     if(python){
       if(child.pid!==undefined)scratchResidue(python.scratch,'worker exit was not observed');
       await removePythonScratch(python.scratch);
     }
     throw error;
-  }finally{exited=true;clearTimeout(outer);if(termTimer)clearTimeout(termTimer);if(killTimer)clearTimeout(killTimer);process.off('SIGINT',signalStop);process.off('SIGTERM',signalStop);options.signal?.removeEventListener('abort',signalStop);await reviews?.close();}
+  }finally{exited=true;clearTimeout(outer);if(termTimer)clearTimeout(termTimer);if(killTimer)clearTimeout(killTimer);await reviews?.close();}
   let groupLeft=false;
   try{
     const pid=child.pid;
+    // Pi's find tool does not wait for a search that it stopped, so the search can outlive the worker for a moment.
+    // Only a run that ended early gets this time. What is still there afterwards is killed and reported.
+    if(pid!==undefined&&!python&&reply&&reply.draft.status!=='completed')await waitForGroupAbsence(pid,performance.now()+500);
     groupLeft=pid!==undefined&&groupExists(pid);
     if(groupLeft){
       signalGroup(child.pid,'SIGKILL');failure=new MillforgeError('CLOSURE_UNCERTAIN','worker left owned processes');
@@ -118,7 +124,7 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   }catch(error){
     if(python&&!(error instanceof MillforgeError))scratchResidue(python.scratch,'owned worker group closure could not be verified');
     throw error;
-  }
+  }finally{release();}
   if(python)await removePythonScratch(python.scratch);
   // A worker that replied has closed its MCP server and reported how that went. A lost worker could not.
   if(!reply&&!await endGroups([...servers]))failure=new MillforgeError('CLOSURE_UNCERTAIN','an MCP server process is still running');

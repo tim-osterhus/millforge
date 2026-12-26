@@ -7,6 +7,7 @@
 - Check installed Pi files before loading them. Another Pi version can run ordinary profiles from a separate npm project after offline checks and an explicit selection. Pi 1.4.0 stays the default. No other version has been checked yet.
 - Refuse changed or unapproved installations with `RUNTIME_UNAPPROVED`, `RUNTIME_DRIFT` or `CATALOG_DRIFT`.
 - Save the real result when a tool times out, is cancelled or exceeds its output limit on macOS. These runs used to end as `CLOSURE_UNCERTAIN` without a result.
+- Save the result of a run that ended early while a stopped `find` search was still exiting. Such a run could end as `CLOSURE_UNCERTAIN` without a result.
 - Report `LIMIT_EXHAUSTED` when an ordinary agent reaches its tool call limit. A later event of the stopped run could replace it with `TOOL_ERROR: orphan tool result`.
 - Add profile v8 and its v9 records for agents that select reviewed Pi extensions. The first is `pi-tool-search/v1`, which declares chosen native tools only after the model searches for them.
 - Add `millforge-tool-observer/v1`, which records repeated tool failures without changing a result or a request. `inspect` lists them.
