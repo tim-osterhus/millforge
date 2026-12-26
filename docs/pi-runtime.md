@@ -564,9 +564,11 @@ line that calls them information and not instructions. Its `correlation` has the
 digest as `millforge_memory_sha256`. Run it like any other request. This works with
 every profile except v5 and v6, which give the context to Python as data.
 
-- The notes count against `input_bytes`, including the header.
-- `run` checks the digest again before it creates anything, so a request that was
-  edited afterwards is refused.
+- The notes count against `input_bytes`, including the header. The supplied profiles
+  allow 256 KiB for the whole input, so the largest snapshot does not fit in them.
+- `run` checks the notes and their digest again before it creates anything. It refuses
+  notes that were changed, moved or lost their digest. The rest of the request is
+  yours to change. Only `attach` compares the owner and the scope with your choice.
 - `inspect` shows the owner, scope, sources, digest and size under `memory`, also
   after the original file has changed or is gone.
 - A request without a snapshot gets no notes and no warning.

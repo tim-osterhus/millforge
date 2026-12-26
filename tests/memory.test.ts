@@ -64,10 +64,11 @@ describe('a selected memory snapshot', () => {
     const root = await temporary(roots), scripted = await peer('openai-completions', []), chosen = await snapshot(root);
     try {
       const changed = async (file: string): Promise<string> => { const output = await attach(chosen)(file); await fs.writeFile(output, (await fs.readFile(output, 'utf8')).replace('SQLite', 'MyList')); return output; };
-      const [altered, large] = await Promise.all([invoke({profile: featureProfile(scripted.origin), root, name: 'altered', prepare: changed}),
-        invoke({profile: featureProfile(scripted.origin, {limits: {input_bytes: 100}}), root, name: 'large', prepare: attach({...chosen, output: path.join(root, 'large.json')})})]);
-      expect([altered.code, large.code, scripted.bodies.length]).toEqual([2, 2, 0]);
-      expect([altered.stderr, large.stderr]).toEqual([expect.stringContaining('differs from its digest'), expect.stringContaining('request input exceeds limit')]);
+      const unmarked = async (file: string): Promise<string> => { const output = await attach({...chosen, output: path.join(root, 'unmarked.json')})(file), value = JSON.parse(await fs.readFile(output, 'utf8')) as Request; await fs.writeFile(output, JSON.stringify({...value, correlation: {}})); return output; };
+      const [altered, large, lost] = await Promise.all([invoke({profile: featureProfile(scripted.origin), root, name: 'altered', prepare: changed}),
+        invoke({profile: featureProfile(scripted.origin, {limits: {input_bytes: 100}}), root, name: 'large', prepare: attach({...chosen, output: path.join(root, 'large.json')})}), invoke({profile: featureProfile(scripted.origin), root, name: 'lost', prepare: unmarked})]);
+      expect([altered.code, large.code, lost.code, scripted.bodies.length]).toEqual([2, 2, 2, 0]);
+      expect([altered.stderr, large.stderr, lost.stderr]).toEqual(['differs from its digest', 'request input exceeds limit', 'saved notes without their digest'].map(text => expect.stringContaining(text)));
       await expect(fs.access(altered.out)).rejects.toThrow();
     } finally { await scripted.close(); }
   }, 60000);
@@ -87,6 +88,10 @@ describe('attaching a snapshot', () => {
     expect(() => requestMemory(attached, {schema: 'millforge-profile/v5'})).toThrow('cannot use a memory snapshot');
     expect(() => requestMemory({...attached, context: rest}, {schema: 'millforge-profile/v7'})).toThrow('differs from its digest');
     expect(requestMemory(request, {schema: 'millforge-profile/v5'})).toBeUndefined();
+    // Notes that lost their mark, or a second set of them, do not pass as ordinary context.
+    for (const unmarked of [{...attached, correlation: request.correlation}, {...attached, context: [...rest, first!], correlation: request.correlation}, {...attached, context: [first!, first!, ...rest]}]) {
+      expect(() => requestMemory(unmarked, {schema: 'millforge-profile/v7'})).toThrow('saved notes without their digest');
+    }
 
     await expect(attachMemory({...chosen, request: chosen.output, output: path.join(root, 'twice.json')})).rejects.toThrow('already has a memory snapshot');
     await expect(attachMemory(chosen)).rejects.toThrow();
@@ -95,11 +100,13 @@ describe('attaching a snapshot', () => {
     await expect(attachMemory({...other, owner: 'web-team'})).rejects.toThrow('another owner or scope');
     await fs.appendFile(chosen.snapshot, 'More.\n');
     await expect(attachMemory(other)).rejects.toThrow('differs from the selected digest');
+    await fs.appendFile(chosen.snapshot, 'x'.repeat(262144));
+    await expect(attachMemory(other)).rejects.toThrow('at most 262144 bytes');
     await expect(fs.access(other.output)).rejects.toThrow();
   });
   it('accepts only a complete snapshot', () => {
     expect(readMemory(notes(decision))).toMatchObject({owner: 'build-team', provenance: header.provenance});
-    for (const raw of ['', decision, JSON.stringify(header), notes(' \n'), notes('x', {owner: ''}), notes('x', {scope: 'a\nb'}), notes('x', {provenance: []}), notes('x', {provenance: [{source: 'a', sha256: 'b'}]}), notes('x', {created_at: 'today'}),
+    for (const raw of ['', decision, JSON.stringify(header), notes(' \n'), notes('x', {owner: ''}), notes('x', {scope: 'a\nb'}), notes('x', {provenance: []}), notes('x', {provenance: [{source: 'a', sha256: 'b'}]}), notes('x', {created_at: 'today'}), notes('x', {created_at: '2026-02-31T00:00:00Z'}),
       notes('x', {schema: 'millforge-memory/v2'}), notes('x', {expires: null}), notes('x'.repeat(262144))]) expect(() => readMemory(raw), raw.slice(0, 80)).toThrow();
   });
 });
