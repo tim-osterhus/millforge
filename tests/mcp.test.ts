@@ -290,6 +290,19 @@ describe('MCP results and connections', () => {
     expect([seen.code, seen.result, seen.starts.length, seen.alive]).toEqual([2, undefined, 2, []]);
   }, 30000);
 
+  it('ends the server of a lost worker, also after a signal', async () => {
+    const seen = await run({fault: {call: 'hang', stubborn: true}, onStart: (child, log) => { void (async () => {
+      const pause = () => new Promise(resolve => setTimeout(resolve, 10));
+      let entries: Obj[];
+      while (!(entries = await log()).some(item => item.method === 'tools/call')) await pause();
+      const worker = Number(entries[0]!.parent);
+      process.kill(worker, 'SIGKILL');
+      while (alive(worker)) await pause();
+      child.kill('SIGINT');
+    })(); }});
+    expect([seen.code, seen.result, seen.starts.length, seen.alive]).toEqual([2, undefined, 1, []]);
+  }, 30000);
+
   it('starts the server at most four times', async () => {
     const seen = await run({fault: {call: 'exit'}, script: [...Array.from({length: 5}, () => find('valve-17')), {text: 'done'}]});
     expect(seen.code, seen.stderr).toBe(0);

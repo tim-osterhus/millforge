@@ -122,12 +122,15 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
       }
     }
   }catch(error){
+    release();
     if(python&&!(error instanceof MillforgeError))scratchResidue(python.scratch,'owned worker group closure could not be verified');
     throw error;
+  }
+  try{
+    if(python)await removePythonScratch(python.scratch);
+    // A worker that replied has closed its MCP server and reported how that went. A lost worker could not.
+    if(!reply&&!await endGroups([...servers]))failure=new MillforgeError('CLOSURE_UNCERTAIN','an MCP server process is still running');
   }finally{release();}
-  if(python)await removePythonScratch(python.scratch);
-  // A worker that replied has closed its MCP server and reported how that went. A lost worker could not.
-  if(!reply&&!await endGroups([...servers]))failure=new MillforgeError('CLOSURE_UNCERTAIN','an MCP server process is still running');
   // These runs have no complete account of a review. What it left is kept as it is.
   if(reviews&&(reviews.unrecorded||reviews.uncertain&&!reply))failure=new MillforgeError('CLOSURE_UNCERTAIN','a review may still be running');
   else if(reviewLeft)failure=new MillforgeError('CLOSURE_UNCERTAIN','a review was still running when its parent ended');
