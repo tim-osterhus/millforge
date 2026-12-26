@@ -74,7 +74,7 @@ export function memoryCredentials():CredentialStore{
 async function temporaryFiles(root:string):Promise<string[]>{
   const result:string[]=[];for(const name of await fs.readdir(root)){const file=path.join(root,name),st=await fs.lstat(file);if(!st.isFile()||st.isSymbolicLink())refuse('unowned temporary entry','CLOSURE_UNCERTAIN');result.push('tmp/'+name);}return result.sort();
 }
-export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCredential?:()=>Promise<string|undefined>):Promise<WorkerReply>{
+export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCredential?:()=>Promise<string|undefined>,onProcess?:(pid:number)=>void):Promise<WorkerReply>{
   recheckRuntime(input.runtime);
   const started=performance.now(),deadline=started+Number(BigInt(input.deadlineNs)-process.hrtime.bigint())/1e6,loaded=await loadProfile(input.profileDir),limits=tightenLimits(loaded.profile,input.request.limits);
   const query=loaded.profile.schema==='millforge-profile/v6';
@@ -155,7 +155,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     }
   })();
   let binding:Awaited<ReturnType<typeof createBinding>>|undefined;
-  const redact=(value:Json):Json=>{if(typeof value==='string'){for(const secret of [binding?.oauthLease?.credential.access,binding?.oauthLease?.credential.refresh,input.credential,...Object.values(input.mcp?.environment??{}).filter(x=>x.length>=8)].filter((x):x is string=>!!x).sort((a,b)=>b.length-a.length))value=value.split(secret).join('[redacted]');return value;}return Array.isArray(value)?value.map(redact):value!==null&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,v])=>[key,redact(v)])):value;};
+  const redact=(value:Json):Json=>{if(typeof value==='string'){for(const secret of [binding?.oauthLease?.credential.access,binding?.oauthLease?.credential.refresh,input.credential].filter((x):x is string=>!!x).sort((a,b)=>b.length-a.length))value=value.split(secret).join('[redacted]');return value;}return Array.isArray(value)?value.map(redact):value!==null&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,v])=>[key,redact(v)])):value;};
   const observer=extended?.tool_observer?createToolObserver({threshold:extended.tool_observer.repeated_failures,signal:controller.signal,redact:text=>redact(text) as string}):undefined;
   const emit=(kind:string,payload:Obj):void=>{payload=redact(payload) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');if(problem&&!['model_end','tool_end','tool_observation','compaction_end',...(codemode?['nested_join']:[])].includes(kind))throw problem;if(kind==='tool_end'){const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');toolBytes+=size;processes?.retainText(toolBytes);}if(kind==='output_partial'){const size=bytes(String(payload.text));if(outputBytes+size>limits.output_bytes)refuse('assistant output exceeds ceiling','OUTPUT_LIMIT');outputBytes+=size;compaction?.text(String(payload.text));}trace.append(kind,payload);};
   const plainTask=[...input.request.context,input.request.task].join('\n\n');
@@ -163,7 +163,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     fail:error=>{problem??=publicError(error);controller.abort();}}):undefined;
   const stopRun=(error:MillforgeError):void=>{problem??=error;controller.abort();};
   if(extended?.mcp&&!input.mcp)refuse('the MCP binding was not admitted','UNSUPPORTED_CAPABILITY');
-  const mcp=extended?.mcp?new McpHost({selection:extended.mcp,server:input.mcp!,home:path.join(input.dir,'pi','mcp'),callSeconds:limits.tool_timeout_seconds,signal:controller.signal,fail:stopRun,redact:text=>redact(text) as string,
+  const mcp=extended?.mcp?new McpHost({selection:extended.mcp,server:input.mcp!,home:path.join(input.dir,'pi','mcp'),callSeconds:limits.tool_timeout_seconds,signal:controller.signal,fail:stopRun,started:pid=>onProcess?.(pid),
     emit:(kind,payload)=>{if(problem)return;try{emit(kind,payload);}catch(error){stopRun(publicError(error));}}}):undefined;
   const emitEnd=(payload:Obj,join?:Obj):void=>{
     payload=redact(payload) as Obj;if(join)join=redact(join) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');
@@ -428,5 +428,5 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
 }
 if(process.env.MILLFORGE_WORKER==='1'&&process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   const abort=new AbortController();let running=false,credentialReply:((value:string|undefined)=>void)|undefined;process.on('SIGTERM',()=>abort.abort());process.on('SIGINT',()=>abort.abort());
-  process.on('message',(value:WorkerInput|{cancel:true}|{credentialReply:true;credential?:string})=>{if('cancel'in value){abort.abort();return;}if('credentialReply'in value){credentialReply?.(value.credential);credentialReply=undefined;return;}if(running)return;running=true;void executeWorker(value,abort.signal,()=>new Promise(resolve=>{credentialReply=resolve;process.send?.({credentialRequest:true});})).then(reply=>{process.send?.({reply},undefined,{},()=>{process.exit(0);});},error=>{const {code,message}=publicError(error);process.send?.({error:{code,message}},undefined,{},()=>{process.exit(2);});});});process.send?.({ready:true});
+  process.on('message',(value:WorkerInput|{cancel:true}|{credentialReply:true;credential?:string})=>{if('cancel'in value){abort.abort();return;}if('credentialReply'in value){credentialReply?.(value.credential);credentialReply=undefined;return;}if(running)return;running=true;void executeWorker(value,abort.signal,()=>new Promise(resolve=>{credentialReply=resolve;process.send?.({credentialRequest:true});}),pid=>process.send?.({started:pid})).then(reply=>{process.send?.({reply},undefined,{},()=>{process.exit(0);});},error=>{const {code,message}=publicError(error);process.send?.({error:{code,message}},undefined,{},()=>{process.exit(2);});});});process.send?.({ready:true});
 }

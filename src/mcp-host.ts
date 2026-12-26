@@ -15,7 +15,7 @@ type Pi = typeof import('@earendil-works/pi-coding-agent');
 type Transport = ReturnType<McpTransportFactory>;
 type Message = Parameters<Transport['send']>[0];
 const maxMessageBytes = 1024 * 1024, graceMs = 500;
-const clip = (value: unknown): string => String(value).slice(0, 80);
+const clip = (value: string): string => value.slice(0, 80);
 const isObject = (value: unknown): value is Obj => typeof value === 'object' && value !== null && !Array.isArray(value);
 /** Requests and notifications that Pi may send. Anything else would reach a part of the server that nobody selected. */
 const outgoing = new Set(['initialize', 'ping', 'tools/list', 'tools/call', 'notifications/initialized', 'notifications/cancelled']);
@@ -30,7 +30,8 @@ export interface McpHostOptions {
   emit: (kind: string, payload: Obj) => void;
   /** Stop the run. */
   fail: (error: MillforgeError) => void;
-  redact: (text: string) => string;
+  /** Report the process group of a started server, so that it can also be ended if this process is lost. */
+  started: (pid: number) => void;
 }
 
 /** One start of the server, as the transport that Pi's MCP client uses. */
@@ -42,7 +43,9 @@ class Connection implements Transport {
   private readonly closes = new Set<() => void>();
   private readonly requests = new Map<unknown, string>();
   private buffer = Buffer.alloc(0);
-  private listed: Obj[] = [];
+  /** Tool lists in progress. Pi can ask for a new list before the last one is complete, so each one has its own pages. */
+  private readonly lists = new Map<unknown, Obj[]>();
+  private readonly pages = new Map<string, Obj[][]>();
   private over = false;
   private closing: Promise<boolean> | undefined;
   constructor(private readonly host: McpHost, readonly number: number) {}
@@ -52,12 +55,13 @@ class Connection implements Transport {
   onClose(listener: () => void) { this.closes.add(listener); return () => { this.closes.delete(listener); }; }
 
   async start(): Promise<void> {
-    await this.host.admit(this);
+    try { await this.host.admit(this); } catch (error) { this.over = true; throw error; }
     if (this.over) throw new Error('MCP connection closed');
     const {command, args, environment} = this.host.options.server, {home} = this.host.options;
     const env = {...environment, PATH: '/usr/bin:/bin', HOME: home, TMPDIR: home, LANG: 'C.UTF-8'};
     // Its own group, so that closing also reaches the server's children. Its error output can be private and is not kept.
     const child = this.child = spawn(command.path, args, {cwd: home, env, detached: true, stdio: ['pipe', 'pipe', 'ignore']});
+    if (child.pid !== undefined) this.host.options.started(child.pid);
     child.stdout!.on('data', (chunk: Buffer) => this.read(chunk));
     child.stdout!.on('error', () => {});
     child.stdin!.on('error', () => {});
@@ -76,7 +80,7 @@ class Connection implements Transport {
       if (!outgoing.has(value.method) || value.method === 'tools/call' && params.name !== this.host.options.selection.tool) throw new Error('this MCP request is not selected');
       // Without the `roots` capability the server does not learn the workspace path.
       if (value.method === 'initialize') value = {...value, params: {...params, capabilities: {}}};
-      if (value.method === 'tools/list' && params.cursor === undefined) this.listed = [];
+      if (value.method === 'tools/list') this.lists.set(value.id, params.cursor === undefined ? [] : this.pages.get(String(params.cursor))?.shift() ?? []);
       if (value.id !== undefined) this.requests.set(value.id, String(value.method));
     }
     await new Promise<void>((resolve, reject) => { stdin.write(JSON.stringify(value) + '\n', error => error ? reject(new Error('MCP connection closed')) : resolve()); });
@@ -84,7 +88,7 @@ class Connection implements Transport {
 
   /** Called by Pi, also when it could not use the server's answers. */
   async close(): Promise<void> {
-    if (!this.over && !this.verified) this.host.ended(this, 'PROTOCOL');
+    if (!this.over) this.host.abandoned(this);
     await this.shutdown();
   }
   /** Close stdin, then signal the group. Resolves to whether the server and its group are gone. */
@@ -146,7 +150,7 @@ class Connection implements Transport {
   private deliver(message: Obj): void { for (const listener of this.messages) listener(message as unknown as Message); }
 
   private answer(method: string, message: Obj): Obj {
-    const {selection, redact} = this.host.options;
+    const {selection} = this.host.options, redact = (text: string): string => this.host.redact(text);
     const failed = (text: string): Obj => ({jsonrpc: '2.0', id: message.id!, result: {content: [{type: 'text', text}], isError: true}});
     if (message.error !== undefined) {
       const general = 'the MCP server reported an error', text = redact(String(isObject(message.error) ? message.error.message : general));
@@ -155,10 +159,13 @@ class Connection implements Transport {
     const result = isObject(message.result) ? message.result : {};
     if (method === 'initialize') this.host.described(result);
     if (method === 'tools/list') {
-      if (!Array.isArray(result.tools) || !result.tools.every(isObject)) refuse('the MCP server sent an invalid tool list', 'UNSUPPORTED_CAPABILITY');
-      this.listed.push(...result.tools as Obj[]);
-      if (this.listed.length > 256) refuse('the MCP server offers more than 256 tools', 'UNSUPPORTED_CAPABILITY');
-      if (typeof result.nextCursor !== 'string' || !result.nextCursor) { this.host.offered(this.listed); if (!this.verified) { this.verified = true; this.host.connected(this); } }
+      const listed = this.lists.get(message.id) ?? [];
+      this.lists.delete(message.id);
+      if (!Array.isArray(result.tools) || !result.tools.every(tool => isObject(tool) && typeof tool.name === 'string' && isObject(tool.inputSchema))) refuse('the MCP server sent an invalid tool list', 'UNSUPPORTED_CAPABILITY');
+      listed.push(...result.tools as Obj[]);
+      if (listed.length > 256) refuse('the MCP server offers more than 256 tools', 'UNSUPPORTED_CAPABILITY');
+      if (typeof result.nextCursor === 'string' && result.nextCursor) this.pages.set(result.nextCursor, [...this.pages.get(result.nextCursor) ?? [], listed]);
+      else { this.host.offered(listed); if (!this.verified) { this.verified = true; this.host.connected(this); } }
     }
     if (method !== 'tools/call') return message;
     const blocks = Array.isArray(result.content) ? result.content : [];
@@ -177,12 +184,18 @@ export class McpHost {
   private catalog: {sha256: string; offered: string[]} | undefined;
   private info: McpCapture['server_info'] | undefined;
   private state: 'starting' | 'running' | 'closing' = 'starting';
+  private readonly secrets: string[];
   private readonly first: Promise<void>;
   private settle!: {resolve: () => void; reject: (error: MillforgeError) => void};
   constructor(readonly options: McpHostOptions) {
     this.first = new Promise((resolve, reject) => { this.settle = {resolve, reject}; });
     this.first.catch(() => {});
+    // Shorter values would also match ordinary words.
+    this.secrets = Object.values(options.server.environment).filter(value => value.length >= 8).sort((a, b) => b.length - a.length);
   }
+
+  /** Applied to what the server returns, so that a selected variable reaches neither the model nor a record through it. */
+  redact(text: string): string { return this.secrets.reduce((value, secret) => value.split(secret).join('[redacted]'), text); }
 
   /** Pi's extension with this server only. No configuration file, sign-in, browser or default transport is used. */
   extension(pi: Pi): ExtensionFactory {
@@ -240,11 +253,12 @@ export class McpHost {
   described(result: Obj): void {
     if (!isObject(result.capabilities) || !isObject(result.capabilities.tools)) refuse('the MCP server offers no tools', 'UNSUPPORTED_CAPABILITY');
     const server = isObject(result.serverInfo) ? result.serverInfo : {};
-    this.info ??= {name: clip(server.name), version: clip(server.version), protocol: clip(result.protocolVersion)};
+    const show = (value: unknown): string => clip(this.redact(String(value)));
+    this.info ??= {name: show(server.name), version: show(server.version), protocol: show(result.protocolVersion)};
   }
   /** Check a complete tool list against the profile, and against the first list of this run. */
   offered(tools: Obj[]): void {
-    const {selection} = this.options, name = mcpToolName(selection), names = tools.map(tool => String(tool.name));
+    const {selection} = this.options, name = mcpToolName(selection), names = tools.map(tool => tool.name as string);
     if (new Set(names).size !== names.length || names.some(item => item.length > 128)) refuse('the MCP server offers tools with unusable names', 'UNSUPPORTED_CAPABILITY');
     const found = tools.find(tool => tool.name === selection.tool);
     if (!found) refuse(`the MCP server does not offer ${selection.tool}. It offers: ${names.join(', ').slice(0, 1000)}`, 'UNSUPPORTED_CAPABILITY');
@@ -262,15 +276,17 @@ export class McpHost {
   }
   ended(connection: Connection, reason: 'EOF' | 'PROTOCOL'): void {
     if (this.state === 'starting') this.refused(new MillforgeError('UNSUPPORTED_CAPABILITY', reason === 'EOF' ? 'the MCP server stopped while it was starting' : 'the MCP server sent an answer that cannot be used'));
-    else if (connection.verified) this.record(connection, 'closed', reason);
+    else this.record(connection, connection.verified ? 'closed' : 'failed', reason);
   }
+  /** Pi gave up on a connection. Its own shutdown of a used one needs no record. */
+  abandoned(connection: Connection): void { if (!connection.verified || this.state === 'starting') this.ended(connection, 'PROTOCOL'); }
   /** Something that no later call can repair. */
   refused(error: MillforgeError): MillforgeError {
     this.settle.reject(error);
     if (this.state !== 'closing') this.options.fail(error);
     return error;
   }
-  private record(connection: Connection, status: 'connected' | 'closed', reason: string | null): void {
+  private record(connection: Connection, status: 'connected' | 'closed' | 'failed', reason: string | null): void {
     if (this.state === 'running') this.options.emit('mcp_connection', {connection: connection.number, status, reason});
   }
 }

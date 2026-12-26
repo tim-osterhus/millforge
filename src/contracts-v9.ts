@@ -255,7 +255,7 @@ export function validateTraceV9(value: unknown, profile: ProfileV8, request: Req
     const {connection, status, reason} = exact(payload, ['connection', 'status', 'reason']);
     if (!profile.mcp) refuse('a connection without an MCP selection');
     integer(connection, 1, mcpConnections);
-    if (choice(status, ['connected', 'closed']) === 'connected' ? reason !== null : !['EOF', 'PROTOCOL'].includes(String(reason))) refuse('invalid MCP connection record');
+    if (choice(status, ['connected', 'closed', 'failed']) === 'connected' ? reason !== null : !['EOF', 'PROTOCOL'].includes(String(reason))) refuse('invalid MCP connection record');
     common = 'output_partial'; payload = {text: ''};
   }
   if (String(kind).startsWith('compaction_')) { common = 'output_partial'; payload = {text: ''}; }
@@ -346,7 +346,8 @@ export function reconcileConnections(trace: readonly Trace[], profile: ProfileV8
   for (const {kind, payload} of trace) {
     if (kind === 'mcp_connection') {
       const connected = payload.status === 'connected', number = Number(payload.connection);
-      if (connected ? open || number <= current : !open || number !== current) refuse('MCP connections are out of order');
+      // A record closes the open connection, or tells how the next start of the server went.
+      if (payload.status === 'closed' ? !open || number !== current : open || number !== current + 1) refuse('MCP connections are out of order');
       current = number;
       open = connected;
       usable ||= connected;

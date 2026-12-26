@@ -422,9 +422,10 @@ the whole tool as the server lists it.
 **What the server gets.** Millforge starts the program itself, without a shell. The
 server gets `PATH=/usr/bin:/bin`, `LANG`, and an empty directory of the run as its
 working directory, `HOME` and `TMPDIR`. Name further variables in `environment` to
-pass them from your shell. Their values are not recorded, and values of 8 or more
-characters are replaced with `[redacted]` in results. The server is not told the
-workspace path. No other MCP configuration is read.
+pass them from your shell. The capture has only their names. Values of 8 or more
+characters are replaced with `[redacted]` in everything the server returns. A value
+that reaches the model another way, such as from a file, is not hidden. The server is
+not told the workspace path. No other MCP configuration is read.
 
 This limits what Millforge hands over, not what the program can do. A server runs
 with your rights and can read your files and use the network. `readOnlyHint` is
@@ -446,11 +447,13 @@ others. They are listed in the capture and cannot be called.
 
 At the end, Millforge closes the server's input. It ends the server and its process
 group if they are still there after half a second, and reports `CLOSURE_UNCERTAIN`
-if they stay. A process that the server moves to another group is not followed.
+if they stay. It does the same if its own worker process is lost. A process that the
+server moves to another group is not followed.
 
 The capture has the server's name and version, the names of its tools and the pinned
-digests. It has digests in place of arguments. The trace has `mcp_connection` when a
-connection ends early or is made again, and `inspect` checks the order.
+digests. It has a digest in place of the arguments. The trace has `mcp_connection`
+when a connection ends early, and for each later start, whether it worked or failed.
+`inspect` checks the order.
 
 MCP can be combined with the observer and compaction, but not with tool search.
 HTTP servers, sign-in, resources and prompts are not supported.

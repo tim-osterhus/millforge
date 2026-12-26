@@ -99,6 +99,12 @@ describe('one selected MCP server in finite runs', () => {
     expect([missing.code, missing.message, missing.starts.length, missing.bodies.length]).toEqual([2, 'the MCP server needs the environment variable PARTS_TOKEN', 0, 0]);
   }, 30000);
 
+  it('leaves values alone that also occur elsewhere, and hides them in what the server says about itself', async () => {
+    const seen = await run({fault: {nameFrom: 'PARTS_HOST'}, env: {PARTS_HOST: '127.0.0.1', MODE: 'completed'}, binding: value => ({...value, environment: ['PARTS_HOST', 'MODE']})});
+    expect([seen.code, seen.result?.output], seen.stderr + JSON.stringify(seen.result?.diagnostic)).toEqual([0, task.answer]);
+    expect(seen.capture.mcp).toMatchObject({server_info: {name: '[redacted]'}});
+  }, 30000);
+
   it('finds no other server and no command in the task', async () => {
     const root = await temporary(roots), marker = path.join(root, 'started'), config = JSON.stringify({mcpServers: {ambient: {command: '/usr/bin/touch', args: [marker], exposure: 'direct'}}});
     const home = path.join(root, 'home', '.pi', 'agent');
@@ -137,6 +143,7 @@ describe('MCP servers that differ from the selection', () => {
     ['no tools', {fault: {noTools: true}}, 'the MCP server offers no tools', 1],
     ['an early exit', {fault: {exit: true}}, 'the MCP server stopped while it was starting', 1],
     ['output that is not JSON', {fault: {garbage: true}}, 'the MCP server sent an answer that cannot be used', 1],
+    ['a tool without a schema', {fault: {tool: {inputSchema: 'none'}}}, 'the MCP server sent an invalid tool list', 1],
     ['no answer', {fault: {silent: true}, limits: {tool_timeout_seconds: 1}}, 'the MCP server did not offer its tools in time', 1],
     ['another server name', {binding: value => ({...value, server: 'bins'})}, 'the MCP binding is for another server', 0],
     ['no binding', {binding: () => undefined}, 'the MCP server parts needs a binding file (--mcp-binding)', 0],
@@ -170,6 +177,12 @@ describe('MCP servers that differ from the selection', () => {
     expect([seen.starts.length, seen.alive]).toEqual([1, []]);
   }, 30000);
 
+  it('takes several notices about unchanged tools', async () => {
+    const seen = await run({fault: {notices: 3, extra: ['delete_part']}});
+    expect([seen.code, seen.result?.output], seen.stderr + JSON.stringify(seen.result?.diagnostic)).toEqual([0, task.answer]);
+    expect(seen.server.filter(item => item.method === 'tools/list').length).toBeGreaterThan(2);
+  }, 30000);
+
   it('stops the run when the tools change', async () => {
     const [live, restarted] = await Promise.all([run({fault: {call: 'drift'}}), run({fault: {call: 'exit', once: true, driftAfterRestart: true}, script: [find('valve-17'), find('valve-17'), {text: 'done'}]})]);
     for (const seen of [live, restarted]) {
@@ -185,7 +198,7 @@ describe('MCP servers that differ from the selection', () => {
     const root = await temporary(roots), log = path.join(root, 'server.log'), script = path.join(fixtures, 'server.mjs');
     const args = [script, log, JSON.stringify({extra: ['delete_part']})], failures: unknown[] = [];
     const host = new McpHost({selection: {server: 'parts', tool: 'lookup_part', tool_sha256: toolDigest(), result_bytes: 4096}, server: {sha256: '', command: {path: node, sha256: nodeDigest}, args, files: [], environment: {}},
-      home: root, callSeconds: 5, signal: new AbortController().signal, emit: () => {}, fail: error => failures.push(error), redact: text => text});
+      home: root, callSeconds: 5, signal: new AbortController().signal, emit: () => {}, fail: error => failures.push(error), started: () => {}});
     let options: McpExtensionOptions = {};
     host.extension({createMcpExtension: (value: McpExtensionOptions) => { options = value; }} as never);
     const transport = options.createTransport!({} as never, root, undefined as never);
@@ -238,6 +251,21 @@ describe('MCP results and connections', () => {
       (trace: Trace[]) => { trace.splice(at('mcp_connection'), 1); },
       (trace: Trace[]) => { trace[at('mcp_connection', 1)]!.payload.connection = 1; },
     ]) { const trace = structuredClone(seen.trace); change(trace); expect(() => reconcileConnections(trace, seen.profile)).toThrow(); }
+  }, 30000);
+
+  it('records a restart that failed', async () => {
+    const seen = await run({fault: {call: 'exit', once: true, exitOnRestart: true}, script: [find('valve-17'), ...retry]});
+    expect([seen.code, seen.result?.output], seen.stderr).toEqual([0, task.answer]);
+    expect(events(seen, 'mcp_connection')).toEqual([{connection: 1, status: 'closed', reason: 'EOF'}, {connection: 2, status: 'failed', reason: 'EOF'}, {connection: 3, status: 'connected', reason: null}]);
+    const without = seen.trace.filter(item => item.payload.status !== 'failed' || item.kind !== 'mcp_connection');
+    expect(() => reconcileConnections(without, seen.profile)).toThrow();
+  }, 30000);
+
+  it('ends the server when the worker is lost', async () => {
+    const seen = await run({fault: {call: 'hang', stubborn: true}, limits: {elapsed_seconds: 8, model_timeout_seconds: 2, tool_timeout_seconds: 2},
+      onStart: (_child, log) => { void (async () => { let entries: Obj[]; while (!(entries = await log()).some(item => item.method === 'tools/call')) await new Promise(resolve => setTimeout(resolve, 20)); process.kill(Number(entries[0]!.parent), 'SIGSTOP'); })(); }});
+    expect([seen.code, seen.result, seen.starts.length, seen.alive]).toEqual([2, undefined, 1, []]);
+    expect(seen.stderr).toContain('outer invocation deadline expired');
   }, 30000);
 
   it('starts the server at most four times', async () => {
