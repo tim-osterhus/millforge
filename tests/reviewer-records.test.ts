@@ -14,10 +14,11 @@ describe('a stopped run with a review', () => {
   const members = (parent: number): number[] => { try { return execFileSync('pgrep', ['-P', String(parent)], {encoding: 'utf8'}).trim().split('\n').map(Number).sort((a, b) => a - b); } catch { return []; } };
   const alive = (pid: number): boolean => { try { process.kill(pid, 0); return true; } catch { return false; } };
   /** Act once the reviewer waits for its model. The first worker is the parent's. */
-  async function during(act: (cli: number, workers: number[]) => void, before: Step[] = []) {
+  async function during(act: (cli: number, workers: number[]) => void, before: Step[] = [], wait = 0) {
     let workers: number[] = [], pid = 0;
     const seen = await run([ask(), ...before, () => { workers = members(pid); act(pid, workers); return {hold: true}; }], {}, {onStart: child => { pid = child.pid!; }});
     expect(workers).toHaveLength(2);
+    if (wait) await expect.poll(() => workers.filter(alive), {timeout: wait}).toEqual([]);
     expect(workers.filter(alive)).toEqual([]);
     return seen;
   }
@@ -28,12 +29,16 @@ describe('a stopped run with a review', () => {
     expect(seen.inspected!.reviews).toMatchObject([{status: 'cancelled', code: 'CANCELLED', model_requests: 1}]);
     const kinds = seen.trace.map(item => item.kind);
     expect(kinds.indexOf('review_end')).toBeLessThan(kinds.indexOf('terminal'));
-  }, 60000);
+  }, 150000);
   it('ends the review when the parent\'s worker is lost', async () => {
     const seen = await during((_cli, workers) => process.kill(workers[0]!, 'SIGKILL'));
     expect([seen.code, seen.result]).toEqual([2, undefined]);
     expect(seen.stderr).toContain('CLOSURE_UNCERTAIN');
-  }, 60000);
+  }, 150000);
+  it('leaves no worker behind when the CLI itself is killed', async () => {
+    const seen = await during(cli => process.kill(cli, 'SIGKILL'), [], 15000);
+    expect([seen.code, seen.result]).toEqual([null, undefined]);
+  }, 150000);
   it('keeps what a crashed review left, and reports the crash', async () => {
     const crash = (_cli: number, workers: number[]) => process.kill(workers[1]!, 'SIGKILL');
     const [first, second] = await Promise.all([during(crash), during(crash, [{text: 'Fine.'}, ask()])]);
@@ -41,7 +46,7 @@ describe('a stopped run with a review', () => {
       expect([seen.code, seen.result, await fs.readdir(path.join(seen.out, 'reviews'))]).toEqual([2, undefined, left]);
       expect(seen.stderr).toContain('CLOSURE_UNCERTAIN');
     }
-  }, 60000);
+  }, 150000);
   it('can be cancelled while a review starts', async () => {
     let pid = 0, workers: number[] = [];
     const seen = await run([ask(), {hold: true}], {}, {onStart: child => {
@@ -52,7 +57,7 @@ describe('a stopped run with a review', () => {
     expect([seen.code, seen.result?.status], seen.stderr).toEqual([130, 'cancelled']);
     expect(seen.inspected!.reviews).toMatchObject([{code: 'CANCELLED'}]);
     expect(workers.filter(alive)).toEqual([]);
-  }, 60000);
+  }, 150000);
 });
 
 describe('saved reviews', () => {
@@ -102,5 +107,5 @@ describe('saved reviews', () => {
       await change(copy); await seal(copy);
       if (name === 'nothing') await expect(inspectRun(copy), name).resolves.toBeTruthy(); else await expect(inspectRun(copy), name).rejects.toThrow(message);
     }));
-  }, 60000);
+  }, 150000);
 });

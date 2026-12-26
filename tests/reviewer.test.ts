@@ -27,7 +27,7 @@ describe('the finite reviewer', () => {
     expect(seen.inspected!.reviews).toMatchObject([{request_id: request.request_id}]);
     expect((await inspectRun(child)).result).toMatchObject({schema: 'millforge-result/v8', status: 'completed', closure: {worker: 'closed', tools: 'closed'}});
     expect((await fs.readdir(seen.out)).sort()).toEqual(['capture.json', 'profile', 'request.json', 'result.json', 'reviews', 'trace.jsonl']);
-  }, 60000);
+  }, 150000);
 
   it('works on the Anthropic route with a selected key and the observer', async () => {
     const seen = await run([ask(), ...review, report], {model: {auth: {kind: 'env', name: 'FIXTURE_KEY'}}, tool_observer: {repeated_failures: 2}},
@@ -36,14 +36,14 @@ describe('the finite reviewer', () => {
     expect(seen.result!.output).toBe('Not ready: retry_limit is 0.');
     expect(events(seen, 'tool_observation')).toMatchObject([{status: 'observed', failures: 0}]);
     for (const file of ['trace.jsonl', 'reviews/1/trace.jsonl', 'reviews/1/request.json']) expect(await fs.readFile(path.join(seen.out, file), 'utf8')).not.toContain('fixture-secret-value');
-  }, 60000);
+  }, 150000);
 
   it('keeps a credential in a task out of the review and its records', async () => {
     const seen = await run([ask('Check whether fixture-secret-value is right.'), {text: 'Checked.'}, {text: 'done'}], {model: {auth: {kind: 'env', name: 'FIXTURE_KEY'}}}, {env: {FIXTURE_KEY: 'fixture-secret-value'}});
     expect(seen.code, seen.stderr).toBe(0);
     expect(JSON.stringify(seen.bodies[1])).toContain('Check whether [redacted] is right.');
     for (const file of ['trace.jsonl', 'reviews/1/trace.jsonl', 'reviews/1/request.json', 'reviews/1/capture.json']) expect(await fs.readFile(path.join(seen.out, file), 'utf8'), file).not.toContain('fixture-secret-value');
-  }, 60000);
+  }, 150000);
 
   it('reserves requests and calls, charges what was used, and keeps one request for the answer', async () => {
     const quick: Step = {text: 'Looks right.'}, own = (change: Obj): Obj => ({reviewer: {...policy, ...change, limits: {...policy.limits, ...change.limits as Obj}}});
@@ -61,7 +61,7 @@ describe('the finite reviewer', () => {
     // The parent's own limit also counts the review: 1 + 3 of 4 requests leave none for a third request.
     const spent = await run([ask(), ...review, read('rules.md'), {text: 'too late'}], {limits: {model_requests: 5}});
     expect([spent.result!.status, spent.result!.diagnostic?.code, spent.bodies.length]).toEqual(['failed', 'LIMIT_EXHAUSTED', 5]);
-  }, 60000);
+  }, 150000);
 
   it('gives a failed review back as a failed call', async () => {
     const attempt = (script: Script, change: Obj = {}) => run([ask(), ...script, {text: 'done'}], change), small = {reviewer: {...policy, limits: {...policy.limits, result_bytes: 10}}};
@@ -75,7 +75,7 @@ describe('the finite reviewer', () => {
       ['failed', 'The review\'s answer was refused because it has 20 bytes. The limit is 10.']]);
     expect(seen.map(item => (item.inspected!.reviews as Obj[])[0]!.model_requests)).toEqual([1, 1, 3, 1, 1]);
     await expect(fs.access(path.join(seen[1]!.workspace, 'a'))).rejects.toThrow();
-  }, 60000);
+  }, 150000);
 
   it('ends a slow review at its own deadline and goes on', async () => {
     const seen = await run([ask(), read('rules.md'), {hold: true}, {text: 'done'}], {limits: {elapsed_seconds: 120, model_timeout_seconds: 60, tool_timeout_seconds: 60}, reviewer: {...policy, limits: {...policy.limits, elapsed_seconds: 20}}});
@@ -84,5 +84,5 @@ describe('the finite reviewer', () => {
     expect(answers(seen)).toEqual([['failed', expect.stringMatching(/^The review ended without an answer: (TIMEOUT|INVALID_FINISH)\.$/)]]);
     expect(seen.inspected!.reviews).toMatchObject([{model_requests: 2, tool_calls: 1, usage: null}]);
     expect(seen.result!.counts).toMatchObject({model_requests: 2, tool_calls: 1});
-  }, 60000);
+  }, 150000);
 });

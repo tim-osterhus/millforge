@@ -503,7 +503,8 @@ nothing else: not the conversation, the profile's instructions or its assets.
 If the budget or the time does not allow a review, the call fails with the reason and
 nothing is started. It also fails if the task has more than 8,000 bytes, or if the
 review fails, runs out of its limits or answers with more than `result_bytes`. The
-model can go on in each of these cases. If Millforge cannot confirm that a review's
+model can go on in each of these cases. As with any tool, a call with more than
+16,384 bytes of arguments ends the run. If Millforge cannot confirm that a review's
 processes have ended, the run ends with `CLOSURE_UNCERTAIN`. Cancelling the run also
 cancels the review, and the run closes only after the review has ended.
 
