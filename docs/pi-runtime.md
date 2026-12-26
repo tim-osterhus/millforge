@@ -114,12 +114,15 @@ A trial and an approval are different things:
   A recipe allows trials and nothing else. A `trial` record is not an approval.
 - An **approval** is the operator's decision. It exists only after `check` has
   saved a report and `select` has recorded the reviewed recipe, that report and the
-  chosen capabilities in `selection.json`. Only then can the installation run
+  chosen capabilities in `selection.json`. Only then can another Pi version run
   without a trial, with your endpoint and credentials. Its runs are recorded as
-  `approved`. A failed check cannot be selected.
+  `approved`. A capability cannot be selected if one of its checks failed. The
+  default Pi needs no approval, and its runs are recorded as `default`.
 
-`check` saves a report either way. When the terminal check fails, the checker ends
-the TUI and everything it started, and reports a failure if a process may remain.
+`check` saves a report either way, unless you interrupt it. The terminal check
+follows every process that the TUI starts. If one outlives the TUI, the check
+fails and the checker ends that process. The checker looks several times a second,
+so it can miss a process that detaches and loses its parent between two looks.
 
 The approval protects against accidental changes. A user who can write to the
 project can also replace its approval files.

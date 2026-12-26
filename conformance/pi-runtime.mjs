@@ -484,18 +484,62 @@ async function catalogProfile(host, peer, api, mode) {
   return {model, dir, document: json(path.join(dir, 'profile.json'))};
 }
 
-/** Whether a process group still has a member. macOS reports EPERM for one that only awaits reaping. */
-function groupExists(group) {
-  try { process.kill(-group, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
-}
-/** End one owned process group within a few seconds. Report whether it is gone. */
-async function endGroup(group, signals) {
-  for (const signal of signals) {
-    if (!groupExists(group)) return true;
-    try { process.kill(-group, signal); } catch { /* The next look decides. */ }
-    for (const end = Date.now() + 2000; Date.now() < end && groupExists(group);) await new Promise(resolve => setTimeout(resolve, 25));
+/** Every running process. A PID can be used again, so `start` tells two processes with the same PID apart. */
+function processes() {
+  let rows;
+  if (process.platform === 'linux') {
+    rows = readdirSync('/proc').filter(name => /^\d+$/.test(name)).flatMap(name => {
+      let stat;
+      try { stat = readFileSync(`/proc/${name}/stat`, 'utf8'); } catch { return []; } // It has just ended.
+      // The command name is in parentheses and can contain anything. See proc_pid_stat(5) for the rest.
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      return [{pid: Number(name), state: fields[0], ppid: Number(fields[1]), pgid: Number(fields[2]), tty: fields[4] === '0' ? '' : fields[4], start: fields[19]}];
+    });
+  } else {
+    const {stdout} = spawnSync('/bin/ps', ['-axo', 'pid=,ppid=,pgid=,stat=,tty=,lstart='], {env: {LC_ALL: 'C'}, encoding: 'utf8', maxBuffer: 16 << 20});
+    rows = (stdout ?? '').trim().split('\n').map(line => {
+      const [pid, ppid, pgid, state, tty, ...start] = line.trim().split(/\s+/);
+      return {pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), state, tty: /^\?+$/.test(tty) ? '' : tty, start: start.join(' ')};
+    });
   }
-  return !groupExists(group);
+  if (!rows.some(row => row.pid === process.pid)) throw new Error('the running processes cannot be listed');
+  return rows.filter(row => !/^[ZX]/.test(row.state));
+}
+/**
+ * Follow a child that leads its own session, and everything it starts. Each look returns those still running.
+ * A process that leaves its group or terminal stays known once a look has seen it below a known parent.
+ */
+function follow(root) {
+  const known = new Map();
+  let first = true;
+  return () => {
+    const rows = processes(), live = new Set(), pids = new Set(), groups = new Set(), terminals = new Set();
+    for (let size = -1; size !== live.size;) {
+      size = live.size;
+      for (const row of rows) {
+        if (live.has(row) || !(first && row.pid === root || known.get(row.pid) === row.start || pids.has(row.ppid) || groups.has(row.pgid) || terminals.has(row.tty))) continue;
+        live.add(row); known.set(row.pid, row.start); pids.add(row.pid); groups.add(row.pgid);
+        if (row.tty) terminals.add(row.tty);
+      }
+    }
+    first = false;
+    return [...live];
+  };
+}
+/** End followed processes within a few seconds. Report whether all of them are gone. */
+async function end(look, which = () => true) {
+  try {
+    for (const signal of ['SIGTERM', 'SIGKILL']) {
+      const sent = new Set();
+      for (const stop = Date.now() + 2000; Date.now() < stop;) {
+        const live = look().filter(which);
+        if (!live.length) return true;
+        for (const {pid} of live) if (!sent.has(pid)) { sent.add(pid); try { process.kill(pid, signal); } catch { /* The next look decides. */ } }
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+    }
+    return !look().filter(which).length;
+  } catch { return false; }
 }
 
 /** Drive the TUI in a real terminal: a reply, an interrupted reply, exit and restored settings. */
@@ -503,11 +547,10 @@ async function terminalSession(host, peer, prepared) {
   const script = ['/usr/bin/script', '/bin/script'].find(file => existsSync(file));
   if (!script) throw new Unavailable('the script command is not installed');
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`, note = name => quote(path.join(prepared.workspace, name));
-  const started = pid => `ps -o lstart= -p ${pid}`;
-  // `script` gives this shell its own session, so the shell's PID also names the process group of the TUI.
-  const command = `cd ${quote(prepared.workspace)}; { echo $$; ${started('$$')}; } > ${note('leader.new')}; mv ${note('leader.new')} ${note('leader')}; ` +
-    `stty rows 32 cols 100; stty -g > ${note('before')}; ` +
-    `${quote(process.execPath)} ${quote(host.cli)} tui --profile ${quote(prepared.args[2])}; echo $? > ${note('exit')}; stty -g > ${note('after')}`;
+  // The shell waits for the last look, so that a process which the TUI left on this terminal is still seen.
+  const command = `cd ${quote(prepared.workspace)}; stty rows 32 cols 100; stty -g > ${note('before')}; ` +
+    `${quote(process.execPath)} ${quote(host.cli)} tui --profile ${quote(prepared.args[2])}; echo $? > ${note('exit')}; stty -g > ${note('after')}; ` +
+    `i=0; while [ ! -e ${note('looked')} ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done`;
   const args = process.platform === 'darwin' ? ['-q', '/dev/null', '/bin/sh', '-c', command] : ['-qefc', command, '/dev/null'];
   // Node's own pipe is a socket, which macOS `script` rejects as standard input. `cat` provides a plain one.
   const env = host.env(peer.origin), child = spawn('/bin/sh', ['-c', 'cat | "$@"', 'sh', script, ...args], {cwd: host.root, env, detached: true, stdio: ['pipe', 'pipe', 'pipe']});
@@ -516,31 +559,34 @@ async function terminalSession(host, peer, prepared) {
   for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { screen += data; });
   child.stdin.on('error', () => {}); // The session can end first. The checks below report that.
   for (const event of ['close', 'error']) child.once(event, () => { closed = true; });
-  /** The session's group, or nothing if it has ended and its number now belongs to another process. */
-  const session = () => {
-    if (!existsSync(inWorkspace(prepared, 'leader'))) return undefined;
-    const [pid, start] = read('leader').split('\n'), now = spawnSync('/bin/sh', ['-c', started(pid)], {env, encoding: 'utf8'}).stdout.trim();
-    return now && now !== start.trim() ? undefined : Number(pid);
-  };
+  const look = follow(child.pid), wait = (check, what, ms) => until(() => { if (stopped) throw new Error(`interrupted by ${stopped}`); return check(); }, what, ms);
+  let watch;
   try {
-    await until(() => screen.includes('in-memory session'), 'the TUI to start');
+    look();
+    watch = setInterval(() => { try { look(); } catch { /* The looks below report it. */ } }, 200);
+    await wait(() => screen.includes('in-memory session'), 'the TUI to start');
     child.stdin.write('hello\r');
-    await until(() => screen.includes('FIRST_REPLY'), 'the first reply');
+    await wait(() => screen.includes('FIRST_REPLY'), 'the first reply');
     child.stdin.write('again\r');
-    await until(() => screen.includes('HELD_REPLY'), 'the held reply');
+    await wait(() => screen.includes('HELD_REPLY'), 'the held reply');
     child.stdin.write('\x1b');
-    await until(() => peer.disconnected() === 1, 'Escape to stop the request');
+    await wait(() => peer.disconnected() === 1, 'Escape to stop the request');
+    look();
     child.stdin.write('/quit\r');
-    await until(() => existsSync(inWorkspace(prepared, 'after')), 'the TUI to exit');
+    await wait(() => { look(); return existsSync(inWorkspace(prepared, 'after')); }, 'the TUI to exit');
+    look();
+    writeFileSync(inWorkspace(prepared, 'looked'), '');
     child.stdin.end();
-    const group = session();
-    await until(() => !group || !groupExists(group), 'every process of the TUI to exit', 5000);
+    await wait(() => !look().length, 'every process of the TUI to exit', 5000);
   } catch (error) { failure = `${error.message}: ${screen.replace(/[^\x20-\x7e]+/g, ' ').slice(-400)}`; }
+  clearInterval(watch);
   // End the session first, while `script` can still reap it. A TUI that ignores SIGHUP outlives its terminal.
-  const group = session(), ended = group === undefined || await endGroup(group, ['SIGTERM', 'SIGKILL']);
+  await end(look, row => row.pgid !== child.pid);
   child.stdin.end();
   await until(() => closed, 'the terminal to close', 2000).catch(() => {});
-  if (!closed) closed = await endGroup(child.pid, ['SIGKILL']);
+  const ended = await end(look);
+  if (!ended) try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Reported below. */ }
+  await until(() => closed, 'the terminal to close', 1000).catch(() => {});
   if (!ended || !closed) failure = `processes of the terminal session may still run. ${failure ?? ''}`;
   if (failure) throw new Error(failure);
   assert.equal(read('exit').trim(), '0');
@@ -548,18 +594,27 @@ async function terminalSession(host, peer, prepared) {
   assert.equal(peer.requests.length, 2);
 }
 
+/** The signal that asked the checker to stop. It ends what it started first, and then reports no results. */
+let stopped;
 async function exercise(project, wanted) {
   const root = realpathSync(await fs.mkdtemp(path.join(tmpdir(), 'millforge-conformance-'))), results = [];
+  const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'], stop = signal => { stopped = signal; };
+  for (const signal of signals) process.on(signal, stop);
   try {
     const host = new Installation(project, root);
     for (const id of wanted) {
+      if (stopped) break;
       try { results.push({id, status: 'passed', detail: await checks[id](host) ?? ''}); }
       catch (error) {
         results.push({id, status: error instanceof Unavailable ? 'unavailable' : 'failed', detail: String(error.message).replaceAll(root, '.').slice(0, 1000)});
       }
       console.error(`${results.at(-1).status.padEnd(11)} ${id} ${results.at(-1).detail}`);
     }
-  } finally { await fs.rm(root, {recursive: true, force: true}); }
+  } finally {
+    await fs.rm(root, {recursive: true, force: true});
+    for (const signal of signals) process.off(signal, stop);
+  }
+  if (stopped) throw new Error(`interrupted by ${stopped}`);
   return results;
 }
 
