@@ -26,11 +26,11 @@ const answer = (body: Body) => {
   const found = /valve-17 bin=(\w+) torque=(\d+)/.exec(lastText(body));
   return {text: found ? `${found[1]}, ${found[2]} Nm` : 'unknown'};
 };
-async function run(script: Script, deferred: string[], change: Obj = {}, api: Api = 'openai-completions') {
+async function run(script: Script, deferred: string[], change: Obj = {}, api: Api = 'openai-completions', env: NodeJS.ProcessEnv = {}) {
   const scripted = await peer(api, script);
   try {
     const profile = deferring(scripted.origin, deferred, change, api);
-    return {...await invoke({profile, files: {'parts.txt': parts}, task: task.question, root: await temporary(roots)}), bodies: scripted.bodies, profile: profile as unknown as ProfileV8};
+    return {...await invoke({profile, files: {'parts.txt': parts}, task: task.question, env, root: await temporary(roots)}), bodies: scripted.bodies, profile: profile as unknown as ProfileV8};
   } finally { await scripted.close(); }
 }
 
@@ -124,6 +124,14 @@ describe('tool search in finite runs', () => {
       expect(JSON.parse(seen.stderr.trim().split("\n").at(-1)!)).toMatchObject({code: 'UNSUPPORTED_CAPABILITY', message: expect.stringContaining(flag)});
       expect(seen.bodies).toEqual([]);
     }
+  }, 30000);
+
+  // Pi puts its own system text before the captured one for such a key, and renames native tools.
+  it.each([['sk-ant-oat01-fixture', 2, 0], ['sk-ant-api03-fixture', 0, 1]] as const)('checks the kind of Anthropic key before any request: %s', async (key, code, requests) => {
+    const seen = await run([{text: 'done'}], ['grep'], {model: {auth: {kind: 'env', name: 'FIXTURE_KEY'}}}, 'anthropic-messages', {FIXTURE_KEY: key});
+    expect([seen.code, seen.bodies.length], seen.stderr).toEqual([code, requests]);
+    if (code) expect(JSON.parse(seen.stderr.trim().split("\n").at(-1)!)).toMatchObject({code: 'INCOMPATIBLE_ROUTE', message: 'a profile with extensions cannot use an Anthropic OAuth token as its key'});
+    expect(seen.stderr).not.toContain(key);
   }, 30000);
 });
 

@@ -286,7 +286,9 @@ directory or project for others.
 
 Version 8 runs only with the default Pi, through `millforge run`, with the
 `openai-completions` or `anthropic-messages` API. Trials, other Pi versions, the
-terminal UI and the optimizer refuse it. Codemode stays in profile v3. A Codemode
+terminal UI and the optimizer refuse it. An Anthropic OAuth token (`sk-ant-oat…`) as
+the key is refused with `INCOMPATIBLE_ROUTE`, because Pi then adds its own system
+text and renames native tools. Codemode stays in profile v3. A Codemode
 script can call a deferred tool before any search, so the two cannot be combined.
 
 ### Tool search

@@ -252,7 +252,9 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
     if(!catalogProvider||profile.model.provider!=='openai'||profile.model.api!=='openai-responses'||model.baseUrl!==oauthBase)refuse('OAuth public route is unavailable','UNSUPPORTED_CAPABILITY');
     if(!options.authHome)refuse('selected OAuth home is unavailable','AUTH_UNAVAILABLE');
     lease=await resolveOAuthLease(options.authHome,oauthOnly(catalogProvider),limits.elapsed_seconds*1000+300000,options.signal);credential=lease.credential.access;
-  }else if(profile.model.auth.kind==='env'){credential=credential??await options.getCredential?.();if(!credential)refuse('named credential unavailable','AUTH_UNAVAILABLE');}
+  }else if(profile.model.auth.kind==='env'){credential=credential??await options.getCredential?.();if(!credential)refuse('named credential unavailable','AUTH_UNAVAILABLE');
+    // For these keys Pi adds its own system text and renames native tools, so requests would differ from the capture.
+    if(options.onTools&&profile.model.api==='anthropic-messages'&&credential.includes('sk-ant-oat'))refuse('a profile with extensions cannot use an Anthropic OAuth token as its key','INCOMPATIBLE_ROUTE');}
   else if(profile.model.auth.kind==='none'&&credential!==undefined)refuse('unexpected credential for keyless profile','AUTH_UNAVAILABLE');
   const requestUrl=profile.model.base_url.replace(/\/$/,'')+(profile.model.api==='openai-responses'?'/responses':profile.model.api==='openai-completions'?'/chat/completions':'/v1/messages?beta=true');
   const selected:Obj={};for(const key of ['name','input','cost','reasoning','thinkingLevelMap','contextWindow','maxTokens','promptCache','inputLimits','samplingParams','samplingParamsByThinkingLevel'])selected[key]=(key==='cost'&&overrides.cost===null?null:(model as unknown as Obj)[key])??null;
