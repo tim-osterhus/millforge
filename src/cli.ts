@@ -36,6 +36,11 @@ export async function main(args:string[],env:SelectionEnv,write:(value:string)=>
         case'export':case'import':arity(p,2);output={digest:(await copyProfile(p[0]!,p[1]!)).digest};break;
         case'restore':{arity(p,1);const value=required(o,'--revision');if(!/^[1-9]\d*$/.test(value))refuse('revision must be a positive integer');output={digest:(await restoreProfile(p[0]!,integer(Number(value),1))).digest};break;}
       }
+    }else if(command==='memory'){
+      if(subcommand!=='attach')refuse('expected memory attach');
+      const {positional,options:o}=argumentsFor(rest,['--request','--snapshot','--owner','--scope','--sha256','--output']);arity(positional,0);
+      const {attachMemory}=await import('./memory.js');
+      output=await attachMemory({request:required(o,'--request'),snapshot:required(o,'--snapshot'),owner:required(o,'--owner'),scope:required(o,'--scope'),sha256:required(o,'--sha256'),output:required(o,'--output')});
     }else if(command==='tui'||(command===undefined&&process.stdin.isTTY&&process.stdout.isTTY)){
       const {positional,options}=argumentsFor(args.slice(1),['--profile']);arity(positional,0);
       const {launchInteractive}=await import('./interactive-launcher.js');

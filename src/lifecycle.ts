@@ -13,6 +13,7 @@ import {portableProfile} from './contracts-v9.js';
 import {loadPythonAdmission} from './python-r1-host.js';
 import {type AdmittedMcp,admitMcp} from './mcp-binding.js';
 import {OwnedReviews} from './reviews.js';
+import {requestMemory} from './memory.js';
 import {admitRuntime,runtimeNeed,type RuntimeAdmission} from './runtime-admission.js';
 import {groupExists,signalGroup} from './process-group.js';
 export interface ExternalTool extends Obj {name:string;path:string;sha256:string;size:number;stat:Obj}
@@ -54,6 +55,7 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   const started=performance.now(),startedNs=process.hrtime.bigint(),startedAt=new Date().toISOString();
   const profileDir=await resolveProfile(options.profile,options.env as SelectionEnv),loaded=await loadProfile(profileDir);
   const request=validateRequest(parseJson(await regularFile(options.request,32*1024*1024)),loaded.profile,loaded.digest),limits=tightenLimits(loaded.profile,request.limits);
+  requestMemory(request,loaded.profile);
   if(request.workspace!==null&&!((await fs.stat(request.workspace)).isDirectory()))refuse('workspace must be a directory');
   // Nothing is created, and no credential is read, until the installed SDK is admitted.
   const runtime=await admitRuntime(runtimeNeed(loaded.profile),options.env);

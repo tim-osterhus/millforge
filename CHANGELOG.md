@@ -13,6 +13,7 @@
 - Add `pi-compaction/v1`, which lets Pi summarize older messages in a finite run. Each summary request counts against the run's limits, and one request is kept for the answer. It is off by default.
 - Add `pi-mcp-stdio/v1`, which gives an agent one read-only tool of one local stdio MCP server. The profile pins the tool. A machine-local file, passed with `run --mcp-binding`, pins the program.
 - Add `millforge-reviewer/v1`, which gives an agent a `review` tool. Each review is a separate read-only run with its own records. Its requests and tool calls are reserved from the limits of the run that asked for it.
+- Add `millforge memory attach`, which puts one saved notes file into a request after checking its digest, owner and scope. `inspect` shows which notes a run had.
 - Bundle optimizer 0.1.3, paired with this version. Older records and campaigns remain readable.
 - Keep the source of both Python sidecars in the repository, with a script that rebuilds the released 0.2.2 archives. Their files have not changed.
 

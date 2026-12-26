@@ -538,6 +538,44 @@ tools and handlers it may register:
 - **Codemode** uses Pi's factory in profile v3. Its nested calls need their own
   budgets and records, so it is not one more row in this table.
 
+## Notes from earlier runs
+
+A run starts without any memory of earlier ones. To give it saved notes, choose one
+snapshot file yourself and attach it to the request:
+
+```text
+{"schema":"millforge-memory/v1","owner":"build-team","scope":"acme/queue","created_at":"2026-12-26T10:00:00Z","provenance":[{"source":"design run 14","sha256":"<digest>"}]}
+Decision: the queue uses SQLite in WAL mode.
+```
+
+```sh
+millforge memory attach --request REQUEST --snapshot FILE \
+  --owner build-team --scope acme/queue --sha256 DIGEST --output NEW_REQUEST
+```
+
+The first line of the file is JSON and the rest is plain text, at most 256 KiB
+together. `provenance` has 1 to 16 sources, each with a digest or `null`. `DIGEST`
+covers the whole file, as in `shasum -a 256 FILE`. Nothing is written if the digest,
+the owner or the scope differ from what you name.
+
+The new request has the exact bytes of the file as its first context entry, after one
+line that calls them information and not instructions. Its `correlation` has their
+digest as `millforge_memory_sha256`. Run it like any other request. This works with
+every profile except v5 and v6, which give the context to Python as data.
+
+- The notes count against `input_bytes`, including the header.
+- `run` checks the digest again before it creates anything, so a request that was
+  edited afterwards is refused.
+- `inspect` shows the owner, scope, sources, digest and size under `memory`, also
+  after the original file has changed or is gone.
+- A request without a snapshot gets no notes and no warning.
+- Notes go only to the run itself, not to its reviewer.
+
+Millforge does not write, search, merge or expire notes, and does not check whether
+they are true or whose they are. The owner, scope and sources are what the file
+states. Whoever accepts a snapshot decides that. A model can also follow notes as if
+they were instructions, so attach only what you would put in the task yourself.
+
 ## Profile v3: optional codemode
 
 To select codemode, retain all required v2 manifest fields and use this capability-specific portion:
