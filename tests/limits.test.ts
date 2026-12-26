@@ -1,6 +1,7 @@
 import {describe,expect,it} from 'vitest';
 import * as fs from 'node:fs/promises';
 import {type ProfileV1,type Json,type Limits,type Obj,limitKeys,object,parseJson,sourcePin,tightenLimits,validateCapture,validateLimits,validateProfile as validateAnyProfile,validateRequest,validateTrace} from '../src/contracts.js';
+import {featureProfile, invoke, peer, temporary} from './support/features.js';
 const validateProfile=(value:unknown):ProfileV1=>validateAnyProfile(value) as ProfileV1;
 async function profile(){return validateProfile(parseJson(await fs.readFile(new URL('../profiles/agent/profile.json',import.meta.url))));}
 describe('finite exact limit contracts',()=>{
@@ -27,4 +28,11 @@ describe('bounded v2 public observation shapes',()=>{
     for(const attempt of [true,0,1.5,f.p.limits.model_requests+1])expect(()=>validateTrace({...value,payload:{...value.payload,attempt}},f.p,f.request,f.capture)).toThrow();
     for(const extra of [{headers:{authorization:'secret'}},{body:'raw prompt'},{reasoning:'private'}])expect(()=>validateTrace({...value,payload:{...value.payload,...extra}},f.p,f.request,f.capture)).toThrow();
   });
+  it('reports the tool call limit, not the result that Pi still delivers for the refused call', async () => {
+    const root = await temporary([]), scripted = await peer('openai-completions', [{tools: [['read', {path: 'a'}]]}, {tools: [['read', {path: 'a'}]]}, {text: 'unreached'}]);
+    try {
+      const run = await invoke({profile: featureProfile(scripted.origin, {limits: {tool_calls: 1}}), files: {a: 'text'}, root});
+      expect(run.result).toMatchObject({status: 'failed', diagnostic: {code: 'LIMIT_EXHAUSTED', message: 'tool call ceiling reached'}, counts: {model_requests: 2, tool_calls: 1}, closure: {tools: 'closed'}});
+    } finally { await scripted.close(); await fs.rm(root, {recursive: true, force: true}); }
+  }, 30000);
 });
