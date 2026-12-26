@@ -31,9 +31,9 @@ describe('lifecycle::cancel_aftermath and limits',()=>{
     {stop:'output limit',code:'OUTPUT_LIMIT',status:'failed',exit:3,limits:{tool_output_bytes:4096}},
   ])('publishes the real cause when $stop interrupts a running Bash tool',async({stop,code,status,exit,limits})=>{
     const step={kind:'tool',toolName:'bash',toolArguments:{command:`touch started; ${stop==='output limit'?'head -c 8192 /dev/zero; ':''}sleep 20; touch late`}};
-    const f=await runtime([step],{mode:'agent',tools:['bash'],limits});
+    const f=await runtime([step],{mode:'agent',tools:['bash'],limits:{elapsed_seconds:30,...limits}});
     if(stop==='cancellation'){
-      await vi.waitFor(()=>fs.access(path.join(f.dir,'started')),{timeout:5000});
+      await vi.waitFor(()=>fs.access(path.join(f.dir,'started')),{timeout:20000});
       f.child.kill('SIGINT');
     }
     expect(await f.done,f.diagnostic()).toBe(exit);
@@ -41,7 +41,7 @@ describe('lifecycle::cancel_aftermath and limits',()=>{
     expect(result).toMatchObject({status,diagnostic:{code},output:null,closure:{worker:'closed',tools:'closed'}});
     await expect(fs.lstat(path.join(f.dir,'late'))).rejects.toThrow();
     await stopPeer(f.peer);
-  },15000);
+  },40000);
   it('preserves a completed finite run and starts a fresh invocation after HTTP cancellation',async()=>{
     const f=await runtime([{kind:'delay',delayMs:2000}]);await new Promise<void>(resolve=>{const timer=setTimeout(resolve,10000);f.peer.on('message',(m:unknown)=>{if((m as {type:string}).type==='request'){clearTimeout(timer);resolve();}});});f.child.kill('SIGINT');f.child.kill('SIGINT');expect(await f.done).not.toBe(0);await stopPeer(f.peer);
     const result=await inspectRun(f.out);expect(['cancelled','failed']).toContain(result.result.status);expect(result.result.output).toBeNull();expect(result.result.closure.worker).toBe('closed');

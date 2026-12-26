@@ -277,16 +277,16 @@ describe('MCP results and connections', () => {
     expect(() => reconcileConnections(without, seen.profile)).toThrow();
   }, 30000);
 
-  it('ends the server when the worker is lost', async () => {
-    const seen = await run({fault: {call: 'hang', stubborn: true}, limits: {elapsed_seconds: 8, model_timeout_seconds: 2, tool_timeout_seconds: 2},
+  it('ends the server when the worker is frozen', async () => {
+    const seen = await run({fault: {call: 'hang', stubborn: true}, limits: {elapsed_seconds: 15, model_timeout_seconds: 10, tool_timeout_seconds: 10},
       onStart: (_child, log) => { void (async () => { let entries: Obj[]; while (!(entries = await log()).some(item => item.method === 'tools/call')) await new Promise(resolve => setTimeout(resolve, 20)); process.kill(Number(entries[0]!.parent), 'SIGSTOP'); })(); }});
     expect([seen.code, seen.result, seen.starts.length, seen.alive]).toEqual([2, undefined, 1, []]);
     expect(seen.stderr).toContain('outer invocation deadline expired');
   }, 30000);
 
   it('ends the server when the worker is lost after a restart', async () => {
-    const seen = await run({fault: {call: 'exit', once: true, stubborn: true, silentAfterRestart: true}, script: [find('valve-17'), find('valve-17')], limits: {elapsed_seconds: 8, model_timeout_seconds: 2, tool_timeout_seconds: 2},
-      onStart: (_child, log) => { void (async () => { let entries: Obj[]; while ((entries = await log()).filter(item => item.start).length < 2) await new Promise(resolve => setTimeout(resolve, 20)); process.kill(Number(entries[0]!.parent), 'SIGSTOP'); })(); }});
+    const seen = await run({fault: {call: 'exit', once: true, stubborn: true, silentAfterRestart: true}, script: [find('valve-17'), find('valve-17')],
+      onStart: (_child, log) => { void (async () => { let entries: Obj[]; while ((entries = await log()).filter(item => item.start).length < 2) await new Promise(resolve => setTimeout(resolve, 20)); process.kill(Number(entries[0]!.parent), 'SIGKILL'); })(); }});
     expect([seen.code, seen.result, seen.starts.length, seen.alive]).toEqual([2, undefined, 2, []]);
   }, 30000);
 

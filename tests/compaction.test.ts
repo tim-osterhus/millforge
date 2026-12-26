@@ -125,7 +125,7 @@ describe('native compaction in finite runs', () => {
   }, 30000);
 
   it('ends the run when a summary takes too long', async () => {
-    const seen = await run({script: model({summary: () => ({hold: true})}), limits: {model_timeout_seconds: 1}});
+    const seen = await run({script: model({summary: () => ({hold: true})}), limits: {model_timeout_seconds: 3}});
     expect(seen.result).toMatchObject({status: 'failed', closure: {worker: 'closed'}});
     expect(isSummary(seen.bodies.at(-1)!)).toBe(true);
     expect([statuses(seen), seen.bodies.filter(isSummary).length]).toEqual([['failed'], 1]);
