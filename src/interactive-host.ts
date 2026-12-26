@@ -6,17 +6,22 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import {refuse} from './contracts.js';
 import {publicError, type LoadedProfile} from './profile.js';
-import {millforgeExtension} from './interactive-extension.js';
+import {Campaigns} from './interactive-campaigns.js';
+import {millforgeExtension, type SessionInfo} from './interactive-extension.js';
 import {createInteractiveModel} from './interactive-model.js';
+import {type CommandReply, type Commands, remoteCommands} from './operator-commands.js';
 
 export interface InteractiveInput {
   root: string;
   loaded: LoadedProfile;
   credential?: string;
   trialOrigin?: string;
+  pi: SessionInfo['pi'];
+  /** The operator's home directory, for paths that they type. The session's own HOME is temporary. */
+  home: string;
 }
 
-async function runInteractive({root, loaded, credential, trialOrigin}: InteractiveInput): Promise<void> {
+async function runInteractive({root, loaded, credential, trialOrigin, pi, home}: InteractiveInput, commands: Commands): Promise<void> {
   const profile = loaded.profile;
   if ((profile.schema !== 'millforge-profile/v1' && profile.schema !== 'millforge-profile/v2') ||
       profile.mode !== 'agent' ||
@@ -44,6 +49,7 @@ async function runInteractive({root, loaded, credential, trialOrigin}: Interacti
   }), {flag: 'wx', mode: 0o600});
 
   const {runtime, model, thinking} = await createInteractiveModel(profile, credential, trialOrigin);
+  const campaigns = new Campaigns({commands, cwd, home, profileDir: loaded.dir, profileDigest: loaded.digest, defaultPi: pi.state === 'default'});
   const settings = SettingsManager.inMemory({
     tuiMode: 'regular',
     cacheWarming: 'off', retry: {enabled: false, maxRetries: 0, provider: {maxRetries: 0}},
@@ -51,7 +57,7 @@ async function runInteractive({root, loaded, credential, trialOrigin}: Interacti
   const resourceLoader = new DefaultResourceLoader({
     cwd: resourceRoot, agentDir: root, settingsManager: settings,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
-    extensionFactories: [millforgeExtension(loaded.dir, `${profile.profile_id} r${profile.revision}`)],
+    extensionFactories: [millforgeExtension({profileDir: loaded.dir, profileLabel: `${profile.profile_id} r${profile.revision}`, pi}, campaigns)],
     additionalSkillPaths: skillPaths,
     agentsFilesOverride: () => ({agentsFiles}),
     appendSystemPrompt: [], appendSystemPromptOverride: () => [profile.instructions],
@@ -88,8 +94,12 @@ async function runInteractive({root, loaded, credential, trialOrigin}: Interacti
 if (process.send) {
   process.on('SIGINT', () => process.kill(process.pid, 'SIGTERM'));
   process.once('message', (input: InteractiveInput) => {
-    process.disconnect?.();
-    void runInteractive(input).catch(error => {
+    const commands = remoteCommands(message => { process.send!(message); });
+    process.on('message', (reply: CommandReply) => commands.receive(reply));
+    process.once('disconnect', commands.lost);
+    // An idle channel must not keep the session alive.
+    process.channel?.unref();
+    void runInteractive(input, commands).catch(error => {
       const diagnostic = publicError(error);
       process.stderr.write(JSON.stringify({code: diagnostic.code, message: diagnostic.message}) + '\n', () => process.exit(2));
     });

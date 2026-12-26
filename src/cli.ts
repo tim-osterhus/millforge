@@ -55,6 +55,13 @@ export async function main(args:string[],env:SelectionEnv,write:(value:string)=>
       const lease=options['--min-validity-seconds'];if(lease!==undefined&&!/^[1-9]\d*$/.test(lease))refuse('validity must be a positive integer');
       const {runAuthCommand}=await import('./auth.js');return await runAuthCommand({command:subcommand as 'login'|'status'|'refresh'|'logout',provider:required(options,'--provider'),env:{...process.env,...env},...(options['--auth-home']?{authHome:options['--auth-home']}:{}),...(options['--receipt']?{receipt:options['--receipt']}:{}),...(lease===undefined?{}:{minValiditySeconds:integer(Number(lease),1,Math.floor(Number.MAX_SAFE_INTEGER/1000))})});
     }else if(command==='optimize'){
+      // The terminal UI starts this command over IPC. Without the UI nobody can cancel it or read its result.
+      if(process.env.MILLFORGE_OPERATOR_COMMAND){
+        delete process.env.MILLFORGE_OPERATOR_COMMAND;
+        if(!process.connected)refuse('the terminal UI that started this command is gone','CANCELLED');
+        process.once('disconnect',()=>process.kill(process.pid,'SIGTERM'));process.channel!.unref();
+        for(const stream of [process.stdout,process.stderr])stream.on('error',()=>{});
+      }
       const {admitRuntime,defaultOnly}=await import('./runtime-admission.js');await admitRuntime(defaultOnly('optimize'),process.env);
       const {dispatchOptimization}=await import('./optimization-dispatch.js');
       return await dispatchOptimization(args.slice(1),fileURLToPath(import.meta.url),process.env,write,writeError);

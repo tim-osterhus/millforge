@@ -27,10 +27,10 @@ Run `millforge` in a terminal to open Pi with the selected profile, or use
 It accepts ordinary v1, v2 and v7 agent profiles with no credential or a named
 environment credential. Use finite `millforge run` for OAuth or Codemode.
 
-The terminal session keeps its history in memory. Use `/millforge` for profile and
-saved-run commands or `/millforge harness2` for commands to run in a separate
-shell. The installed PTY proof covers Linux with a scripted loopback endpoint.
-The macOS terminal path has no installed PTY proof.
+The terminal session keeps its history in memory. Use `/millforge select` to choose
+the profile for new sessions, and `/millforge harness2` to prepare, start, compare and
+decide a Harness² campaign. Installed terminal proofs with scripted loopback endpoints cover the
+session on Linux and macOS, and campaigns on Linux.
 See [terminal use and limits](docs/pi-runtime.md#terminal-ui).
 
 ## Optional Python R1

@@ -111,10 +111,10 @@ explicit_package_bases = true
 # repository runtime metadata under `millrace-agents/` is not package code, and
 # the private Forge subset is upstream-derived code covered by provenance tests
 # rather than Millforge's owned type surface.
-# The optional R1 sidecar and Node PTY driver have separate verification.
+# The optional R1 sidecar and Node PTY drivers have separate verification.
 exclude = '''(?x)^(
     (ref-forge|millrace-agents|src/millforge/_forge|optional)/ |
-    tests/fixtures/(eval_workflow/workspace/|python-r1/|tui-pty\.py$)
+    tests/fixtures/(eval_workflow/workspace/|python-r1/|tui-(pty|campaign|session)\.py$)
 )'''
 
 [[tool.mypy.overrides]]
@@ -122,4 +122,4 @@ module = "millforge._forge.*"
 follow_imports = "skip"
 
 [tool.ruff]
-extend-exclude = ["optional", "tests/fixtures/python-r1", "tests/fixtures/tui-pty.py"]
+extend-exclude = ["optional", "tests/fixtures/python-r1", "tests/fixtures/tui-pty.py", "tests/fixtures/tui-campaign.py", "tests/fixtures/tui-session.py"]

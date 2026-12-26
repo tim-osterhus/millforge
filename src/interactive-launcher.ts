@@ -1,6 +1,6 @@
 import {fork, spawnSync} from 'node:child_process';
 import {mkdtemp, rm} from 'node:fs/promises';
-import {constants, tmpdir} from 'node:os';
+import {constants, homedir, tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {refuse, type ProfileV1, type ProfileV2} from './contracts.js';
@@ -8,6 +8,7 @@ import {loadProfile, resolveProfile, type SelectionEnv} from './profile.js';
 import {ordinaryProfile} from './contracts-v8.js';
 import {admitRuntime, recheckRuntime, runtimeNeed} from './runtime-admission.js';
 import type {InteractiveInput} from './interactive-host.js';
+import {type CommandMessage, OperatorCommands} from './operator-commands.js';
 
 export function shellQuote(value: string): string {
   return /^[A-Za-z0-9_./-]+$/.test(value) ? value : "'" + value.replaceAll("'", "'\\''") + "'";
@@ -66,6 +67,10 @@ export async function launchInteractive(
     if (key !== name && process.env[key] !== undefined) env[key] = process.env[key];
   }
 
+  const restore = (): void => { spawnSync(stty, [terminalState], {env: {}, stdio: ['inherit', 'ignore', 'ignore']}); };
+  // A closed terminal must not end the launcher before what it started.
+  for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {});
+
   try {
     // The host imports Pi at startup, so this is the last point where a changed file can be refused.
     recheckRuntime(runtime);
@@ -75,8 +80,12 @@ export async function launchInteractive(
     });
     let requestedSignal: NodeJS.Signals | undefined;
     let shutdownTimer: NodeJS.Timeout | undefined;
+    let stopWaiting: (() => void) | undefined;
+    const commands = new OperatorCommands(reply => { if (child.connected) child.send(reply, () => {}); }, process.env);
+    child.on('message', (message: CommandMessage) => commands.handle(message));
     const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
     const forward = (signal: NodeJS.Signals): void => {
+      if (stopWaiting) { if (signal === 'SIGINT') stopWaiting(); return; }
       if (requestedSignal) return;
       requestedSignal = signal;
       child.kill(signal === 'SIGINT' ? 'SIGTERM' : signal);
@@ -86,7 +95,8 @@ export async function launchInteractive(
     };
     for (const signal of signals) process.on(signal, forward);
     try {
-      const input: InteractiveInput = {root, loaded, ...(credential === undefined ? {} : {credential}),
+      const {pi, state} = runtime.evidence;
+      const input: InteractiveInput = {root, loaded, pi: {version: pi.version, state, root: runtime.root}, home: homedir(), ...(credential === undefined ? {} : {credential}),
         ...(runtime.evidence.trial_origin ? {trialOrigin: runtime.evidence.trial_origin} : {})};
       const exit = await new Promise<{code: number | null; signal: NodeJS.Signals | null}>((resolve, reject) => {
         let failure: Error | undefined;
@@ -101,13 +111,21 @@ export async function launchInteractive(
         // Pi cannot write its restore sequences after an uncatchable signal.
         process.stdout.write('\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l\x1b[?25h\x1b[0m\x1b[<u\x1b[>4;0m');
       }
+      if (commands.running) {
+        // The session is over, so give the terminal back before the wait.
+        restore();
+        writeError('Stopping what the session started. This waits for its processes to end. Ctrl-C ends the wait.\n');
+        const {left, unproven} = await commands.close(new Promise<void>(resolve => { stopWaiting = resolve; }));
+        writeError(left.length ? `Still stopping: process ${left.join(', ')}. Check it before you use its results.\n` : unproven ? 'It ended, but some of its processes may still run. Their end was not confirmed.\n' : 'Stopped.\n');
+        if (!signal && (left.length || unproven)) return 3;
+      }
       return signal ? 128 + constants.signals[signal] : exit.code ?? 2;
     } finally {
       clearTimeout(shutdownTimer);
       for (const signal of signals) process.off(signal, forward);
     }
   } finally {
-    spawnSync(stty, [terminalState], {env: {}, stdio: ['inherit', 'ignore', 'ignore']});
+    restore();
     await rm(root, {recursive: true, force: true});
   }
 }

@@ -14,6 +14,7 @@
 - Add `pi-mcp-stdio/v1`, which gives an agent one read-only tool of one local stdio MCP server. The profile pins the tool. A machine-local file, passed with `run --mcp-binding`, pins the program.
 - Add `millforge-reviewer/v1`, which gives an agent a `review` tool. Each review is a separate read-only run with its own records. Its requests and tool calls are reserved from the limits of the run that asked for it.
 - Add `millforge memory attach`, which puts one saved notes file into a request after checking its digest, owner and scope. `inspect` shows which notes a run had.
+- Prepare, start, cancel, compare and decide Harness² campaigns from the terminal UI with `/millforge harness2`. Starting and adopting need the operator's own confirmation. `/millforge select` chooses the profile for new sessions, and `/millforge profile` also shows the Pi version.
 - Bundle optimizer 0.1.3, paired with this version. Older records and campaigns remain readable.
 - Keep the source of both Python sidecars in the repository, with a script that rebuilds the released 0.2.2 archives. Their files have not changed.
 

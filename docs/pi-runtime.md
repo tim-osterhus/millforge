@@ -142,16 +142,63 @@ authentication or a named environment credential. Interactive OAuth is unavailab
 `millforge run` for OAuth and profile-v3 Codemode. The TUI refuses Python R1
 profiles.
 
-Use `/millforge profile` to display the selected profile, current model and active
-tools. It also shows the commands to validate a profile and inspect a saved run.
-Use `/millforge harness2` for the optimizer commands and approval steps.
-The slash command only displays guidance. The external CLI checks optimizer
-availability and compatibility when you invoke an optimizer command.
+| Command | What it does |
+| --- | --- |
+| `/millforge profile` | Shows the Pi version and its installation, the profile, model and tools of this session. |
+| `/millforge select [DIR]` | Shows another profile and saves it as the one for new sessions, like `millforge profile select`. |
+| `/millforge harness2 [CAMPAIGN]` | Prepares, starts, cancels, compares and decides a Harness² campaign. |
+
+The open session always keeps its profile and its Pi version. A new selection, or
+a change of the installation, takes effect the next time you start `millforge`.
+
+### Harness² campaigns in the terminal UI
+
+`/millforge harness2` is a menu over `millforge optimize`. It needs the
+[optional optimizer](#optional-optimizer). If the optimizer is missing or does not
+match, the menu says so and accepts the path of another one for this session.
+Campaigns need the default Pi installation, so a session on another one does not offer them.
+
+1. **Prepare.** Name your campaign file, choose the profile to improve and name a new
+   directory. The view then shows the profile, target, task, allowed changes and budget.
+   The profile can be the one of the campaign file, the one of this session or another
+   profile v2 with the same model, endpoint and sign-in. A campaign with another profile
+   needs a new name, and drops the bindings of the campaign file. Its own campaign file is
+   saved beside the new directory as `DIR.campaign.json`.
+2. **Start.** Approve the shown budget by typing the campaign's name, or name an
+   approval file from its owner. Either approves only the campaign that is shown. It is
+   saved in `CAMPAIGN-approvals/`, beside the campaign.
+3. **Follow.** You can go on working. The status line shows that the campaign is
+   running and for how long. The optimizer reports no finer progress. One campaign can
+   run in each session.
+4. **Compare.** When it has ended, open the campaign again. You see the checks,
+   requests, tool calls and time of each candidate, the recommendation, and every
+   change from your profile.
+5. **Decide.** Adopt the recommended candidate, or decline. The prompt shows the
+   destination, the evidence and the changes. Either decision is recorded in a new
+   directory, and nothing is adopted without this step. You can then use the adopted
+   profile for new sessions. Only a completed search can be decided.
+
+The optimizer checks each step and keeps the records. A campaign starts once. If it
+was cancelled or interrupted, you can read it but not start it again. If a decision was
+interrupted, the menu finishes that same decision and offers no other.
+
+A campaign belongs to its terminal. Leaving the UI or losing the terminal cancels the
+campaign and waits up to 30 seconds for its processes to end. Ctrl-C ends that wait. The
+launcher says so if a process is still stopping or its end could not be confirmed. It then
+exits with 3, unless a signal ended the session. Use `millforge optimize run` for a campaign that should outlive the session.
+
+The menu starts and decides only campaigns for profile v2. Codemode campaigns can be
+read here, and need the command line for everything else. Running a campaign needs
+the Linux containment that its qualification names, also where the UI itself runs on
+macOS. `optimize candidate`, `optimize assess` and library entries stay on the command
+line.
 
 The TUI keeps session history in memory and produces no finite invocation
-records. Finite run budgets and settlement apply to `millforge run`. The installed
-PTY proof covers Linux with a scripted loopback endpoint. The macOS terminal
-path has no installed PTY proof.
+records. Finite run budgets and settlement apply to `millforge run`. Installed
+terminal proofs with scripted loopback endpoints cover the session, choosing a profile,
+resizing, interruption and exit on Linux and macOS. On Linux they also cover the campaign
+menus, with the optimizer's test peers in place of containers. No campaign has run in
+deployed containment from the UI.
 
 ## Profile v2: reasoning and Luna OAuth
 
