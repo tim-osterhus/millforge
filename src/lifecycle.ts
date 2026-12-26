@@ -11,6 +11,7 @@ import {queryBridgeProtocol} from './contracts-v7.js';
 import {contextBridgeProtocol} from './contracts-v6.js';
 import {loadPythonAdmission} from './python-r1-host.js';
 import {admitRuntime,runtimeNeed,type RuntimeAdmission} from './runtime-admission.js';
+import {groupExists,signalGroup} from './process-group.js';
 export interface ExternalTool extends Obj {name:string;path:string;sha256:string;size:number;stat:Obj}
 export interface RunOptions {profile?:string;request:string;outputDir:string;env:NodeJS.ProcessEnv;signal?:AbortSignal;authHome?:string}
 export interface WorkerInput {dir:string;profileDir:string;request:Request;credential?:string;authHome?:string;tools:ExternalTool[];deadlineNs:string;startedAt:string;runtime:RuntimeAdmission;python?:{manifest:string;sha256:string;scratch:string}}
@@ -23,8 +24,6 @@ export async function executableIdentity(name:string,searchPath:string):Promise<
 export async function verifyExecutables(tools:ExternalTool[],searchPath?:string):Promise<void>{
   for(const expected of tools){try{const st=await fs.stat(expected.path),data=await regularFile(expected.path,32*1024*1024);const current:ExternalTool={name:expected.name,path:expected.path,sha256:hash(data),size:data.length,stat:{dev:st.dev,ino:st.ino,mode:st.mode,mtime_ms:st.mtimeMs}};if(JSON.stringify(current)!==JSON.stringify(expected)||searchPath!==undefined&&JSON.stringify(await executableIdentity(expected.name,searchPath))!==JSON.stringify(expected))refuse('captured executable identity changed','UNSUPPORTED_CAPABILITY');}catch{refuse('captured executable is unavailable or changed','UNSUPPORTED_CAPABILITY');}}
 }
-function groupExists(pid:number):boolean{try{process.kill(-pid,0);return true;}catch(error){if((error as NodeJS.ErrnoException).code==='ESRCH')return false;throw error;}}
-function killGroup(child:ChildProcess,signal:NodeJS.Signals):void{if(child.pid)try{process.kill(-child.pid,signal);}catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;}}
 function scratchResidue(scratch:string,reason:string):never{
   return refuse(`Python IPC scratch retained at /tmp/${path.basename(scratch)} (${reason})`,'CLOSURE_UNCERTAIN');
 }
@@ -67,9 +66,9 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   const hardDeadline=started+limits.elapsed_seconds*1000;
   let cleanupDeadline=hardDeadline;
   let reply:WorkerReply|undefined,failure:MillforgeError|undefined,requested=false,termTimer:NodeJS.Timeout|undefined,killTimer:NodeJS.Timeout|undefined;
-  const stop=():void=>{if(requested)return;requested=true;cleanupDeadline=Math.min(cleanupDeadline,performance.now()+5000);if(child.connected)child.send({cancel:true},()=>{});termTimer=setTimeout(()=>killGroup(child,'SIGTERM'),1500);killTimer=setTimeout(()=>killGroup(child,'SIGKILL'),3500);};
+  const stop=():void=>{if(requested)return;requested=true;cleanupDeadline=Math.min(cleanupDeadline,performance.now()+5000);if(child.connected)child.send({cancel:true},()=>{});termTimer=setTimeout(()=>signalGroup(child.pid,'SIGTERM'),1500);killTimer=setTimeout(()=>signalGroup(child.pid,'SIGKILL'),3500);};
   const signalStop=():void=>stop();process.on('SIGINT',signalStop);process.on('SIGTERM',signalStop);options.signal?.addEventListener('abort',signalStop,{once:true});if(options.signal?.aborted)stop();
-  const outer=setTimeout(()=>{failure=new MillforgeError('TIMEOUT','outer invocation deadline expired');killGroup(child,'SIGKILL');},Math.max(1,hardDeadline-performance.now()));
+  const outer=setTimeout(()=>{failure=new MillforgeError('TIMEOUT','outer invocation deadline expired');signalGroup(child.pid,'SIGKILL');},Math.max(1,hardDeadline-performance.now()));
   try{
     await new Promise<void>((resolve,reject)=>{
       child.on('message',(message:unknown)=>{const m=message as {ready?:boolean;credentialRequest?:boolean;reply?:WorkerReply;error?:{code:string;message?:string}};if(m.ready){const input:WorkerInput={dir,profileDir,request,tools,deadlineNs:(startedNs+BigInt((limits.elapsed_seconds-5)*1e9)).toString(),startedAt,runtime,...(credential===undefined?{}:{credential}),...(selectedAuthHome?{authHome:selectedAuthHome}:{}),...(python?{python}:{})};child.send(input);}else if(m.credentialRequest){const selected=requested||credentialName===null?undefined:options.env[credentialName];child.send({credentialReply:true,...(selected===undefined?{}:{credential:selected})});}else if(m.reply)reply=m.reply;else if(m.error){const code=choice(m.error.code,[...codes,...runtimeCodes]);failure=new MillforgeError(code,(runtimeCodes as readonly string[]).includes(code)&&m.error.message?m.error.message:'worker refused before capture');}});
@@ -87,7 +86,7 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
     const pid=child.pid;
     groupLeft=pid!==undefined&&groupExists(pid);
     if(groupLeft){
-      killGroup(child,'SIGKILL');failure=new MillforgeError('CLOSURE_UNCERTAIN','worker left owned processes');
+      signalGroup(child.pid,'SIGKILL');failure=new MillforgeError('CLOSURE_UNCERTAIN','worker left owned processes');
       if(python&&pid!==undefined){
         if(!(await waitForGroupAbsence(pid,Math.min(cleanupDeadline,performance.now()+250)))){
           scratchResidue(python.scratch,'owned worker group is still present after force stop');

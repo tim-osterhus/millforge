@@ -13,6 +13,7 @@ import {createBinding} from './bindings.js';
 import {millforgeVersion} from './versions.js';
 import {recheckRuntime,trialFetch} from './runtime-admission.js';
 import {ordinaryProfile} from './contracts-v8.js';
+import {groupExists,signalGroup} from './process-group.js';
 import {CodemodeGuard,assertCodemodeRoots,codemodeDeclarations,materializeCodemode} from './codemode-host.js';
 import {pythonObservationLimit,pythonToolName,pythonToolSchema,validatePythonArguments} from './contracts-v5.js';
 import {contextBridgeProtocol,contextPrompt,describeContext,type PreloadProblem} from './contracts-v6.js';
@@ -20,8 +21,6 @@ import {queryBridgeProtocol, queryDiagnostic, requestQuery} from './contracts-v7
 import {digest,type QueryStop} from './python-query-runtime.js';
 import {failedCell,loadPythonAdmission,PythonActionObserver,PythonBridge,type PythonQueryFrame,type PythonQueryControl} from './python-r1-host.js';
 const delay=(ms:number):Promise<void>=>new Promise(resolve=>setTimeout(resolve,ms));
-function alive(pid:number):boolean{try{process.kill(-pid,0);return true;}catch(error){if((error as NodeJS.ErrnoException).code==='ESRCH')return false;throw error;}}
-function signalGroup(child:ChildProcess,signal:NodeJS.Signals):void{if(child.pid)try{process.kill(-child.pid,signal);}catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;}}
 /** Retain group handles even after the main shell exits, so detached descendants prevent success. */
 export class OwnedProcesses {
   private children=new Set<ChildProcess>();private pending=new Set<Promise<unknown>>();private retainedText=0;private reservedRaw=0;private stopped=false;private cleanup?:Promise<boolean>;
@@ -31,7 +30,7 @@ export class OwnedProcesses {
     if(this.stopped||this.signal.aborted||performance.now()>=this.deadline)return Promise.reject(new MillforgeError('TIMEOUT','tool admission closed'));
     const job=new Promise<{exitCode:number|null}>((resolve,reject)=>{
       const child=spawn('/bin/bash',['--noprofile','--norc','-c',command],{cwd,env:this.env,detached:true,stdio:['ignore','pipe','pipe']});this.children.add(child);let problem:MillforgeError|undefined,accept=true,received=0,rawReceived=0,held=Buffer.alloc(0),killTimer:NodeJS.Timeout|undefined;
-      const abort=():void=>{accept=false;signalGroup(child,'SIGTERM');killTimer??=setTimeout(()=>signalGroup(child,'SIGKILL'),1000);};
+      const abort=():void=>{accept=false;signalGroup(child.pid,'SIGTERM');killTimer??=setTimeout(()=>signalGroup(child.pid,'SIGKILL'),1000);};
       this.signal.addEventListener('abort',abort,{once:true});options.signal?.addEventListener('abort',abort,{once:true});
       const timeout=Math.max(1,Math.min(this.deadline-performance.now(),this.toolTimeout*1000,(options.timeout??this.toolTimeout)*1000));
       const timer=setTimeout(()=>{problem=new MillforgeError('TIMEOUT','tool deadline expired');this.onStop?.(problem);abort();},timeout);
@@ -46,7 +45,7 @@ export class OwnedProcesses {
       child.once('close',(code)=>{if(accept)filtered(Buffer.alloc(0),true);held=Buffer.alloc(0);this.reservedRaw+=received;clearTimeout(timer);if(killTimer)clearTimeout(killTimer);accept=false;this.signal.removeEventListener('abort',abort);options.signal?.removeEventListener('abort',abort);if(problem)reject(problem);else if(this.signal.aborted||options.signal?.aborted)reject(new MillforgeError('CANCELLED','tool cancelled'));else resolve({exitCode:code});});
     });this.pending.add(job);void job.then(()=>this.pending.delete(job),()=>this.pending.delete(job));return job;
   }};}
-  close():Promise<boolean>{return this.cleanup??=(async()=>{this.stopped=true;for(const child of this.children)signalGroup(child,'SIGTERM');const until=performance.now()+1000;while(performance.now()<until&&[...this.children].some(c=>c.pid&&alive(c.pid)))await delay(20);for(const child of this.children)if(child.pid&&alive(child.pid))signalGroup(child,'SIGKILL');await Promise.race([Promise.allSettled([...this.pending]),delay(400)]);return this.pending.size===0&&[...this.children].every(c=>!c.pid||!alive(c.pid));})();}
+  close():Promise<boolean>{return this.cleanup??=(async()=>{this.stopped=true;for(const child of this.children)signalGroup(child.pid,'SIGTERM');const until=performance.now()+1000;while(performance.now()<until&&[...this.children].some(c=>c.pid&&groupExists(c.pid)))await delay(20);for(const child of this.children)if(child.pid&&groupExists(child.pid))signalGroup(child.pid,'SIGKILL');await Promise.race([Promise.allSettled([...this.pending]),delay(400)]);return this.pending.size===0&&[...this.children].every(c=>!c.pid||!groupExists(c.pid));})();}
 }
 /** Public native tool details describe both byte/line truncation and explicit result ceilings. */
 export function nativeTruncated(name:string,result:unknown):boolean{

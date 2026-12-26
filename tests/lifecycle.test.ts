@@ -1,4 +1,4 @@
-import {afterEach,describe,expect,it} from 'vitest';
+import {afterEach,describe,expect,it,vi} from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {tmpdir} from 'node:os';
@@ -25,6 +25,23 @@ describe('lifecycle::preadmission and executable identity',()=>{
   it('does not import Pi, download tools or adopt populated home binaries when PATH tools are missing',async()=>{const f=await runtime([{kind:'normal'}],{mode:'agent',tools:['find'],path:'/millforge-missing-path'});expect(await f.done).toBe(2);expect(f.diagnostic()).toContain('UNSUPPORTED_CAPABILITY');expect(await fs.readFile(path.join(f.dir,'.pi','agent','bin','fd'),'utf8')).toBe('HOME_BIN_SENTINEL');await expect(fs.lstat(f.out)).rejects.toThrow();await stopPeer(f.peer);});
 });
 describe('lifecycle::cancel_aftermath and limits',()=>{
+  it.each([
+    {stop:'tool timeout',code:'TIMEOUT',status:'timeout',exit:124,limits:{tool_timeout_seconds:1}},
+    {stop:'cancellation',code:'CANCELLED',status:'cancelled',exit:130,limits:{}},
+    {stop:'output limit',code:'OUTPUT_LIMIT',status:'failed',exit:3,limits:{tool_output_bytes:4096}},
+  ])('publishes the real cause when $stop interrupts a running Bash tool',async({stop,code,status,exit,limits})=>{
+    const step={kind:'tool',toolName:'bash',toolArguments:{command:`touch started; ${stop==='output limit'?'head -c 8192 /dev/zero; ':''}sleep 20; touch late`}};
+    const f=await runtime([step],{mode:'agent',tools:['bash'],limits});
+    if(stop==='cancellation'){
+      await vi.waitFor(()=>fs.access(path.join(f.dir,'started')),{timeout:5000});
+      f.child.kill('SIGINT');
+    }
+    expect(await f.done,f.diagnostic()).toBe(exit);
+    const {result}=await inspectRun(f.out);
+    expect(result).toMatchObject({status,diagnostic:{code},output:null,closure:{worker:'closed',tools:'closed'}});
+    await expect(fs.lstat(path.join(f.dir,'late'))).rejects.toThrow();
+    await stopPeer(f.peer);
+  },15000);
   it('preserves a completed finite run and starts a fresh invocation after HTTP cancellation',async()=>{
     const f=await runtime([{kind:'delay',delayMs:2000}]);await new Promise<void>(resolve=>{const timer=setTimeout(resolve,10000);f.peer.on('message',(m:unknown)=>{if((m as {type:string}).type==='request'){clearTimeout(timer);resolve();}});});f.child.kill('SIGINT');f.child.kill('SIGINT');expect(await f.done).not.toBe(0);await stopPeer(f.peer);
     const result=await inspectRun(f.out);expect(['cancelled','failed']).toContain(result.result.status);expect(result.result.output).toBeNull();expect(result.result.closure.worker).toBe('closed');
@@ -35,6 +52,24 @@ describe('lifecycle::cancel_aftermath and limits',()=>{
 });
 
 describe('lifecycle::owned tools, late writers and stuck children',()=>{
+  it('signals a group whose only member has exited but is not yet reaped',async()=>{
+    const {groupExists,signalGroup}=await import('../src/process-group.js');
+    const child=spawn('/bin/sh',['-c','exit 0'],{detached:true,stdio:'ignore'}),pid=child.pid!;
+    const closed=new Promise(resolve=>child.once('close',resolve));
+    // Blocking the event loop keeps the exited child unreaped, which macOS reports as EPERM.
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,300);
+    expect(groupExists(pid)).toBe(true);
+    expect(()=>signalGroup(pid,'SIGTERM')).not.toThrow();
+    await closed;
+    expect(groupExists(pid)).toBe(false);
+  });
+  it('keeps closure uncertain while a group cannot be signalled',async()=>{
+    const {OwnedProcesses}=await import('../src/pi-host.js'),dir=await root();
+    const owner=new OwnedProcesses(new AbortController().signal,performance.now()+8000,4096,5,{PATH:process.env.PATH??'',HOME:dir,TMPDIR:dir});
+    await owner.operations().exec('exit 0',dir,{onData:()=>{}});
+    const kill=vi.spyOn(process,'kill').mockImplementation(()=>{throw Object.assign(new Error('refused'),{code:'EPERM'});});
+    try{expect(await owner.close()).toBe(false);}finally{kill.mockRestore();}
+  });
   it('drains an owned process and withholds a single oversized chunk',async()=>{const {OwnedProcesses}=await import('../src/pi-host.js');const abort=new AbortController(),dir=await root();const owner=new OwnedProcesses(abort.signal,performance.now()+3000,16,2,{PATH:process.env.PATH??'',HOME:dir,TMPDIR:dir});let retained=0;await expect(owner.operations().exec(`${JSON.stringify(process.execPath)} -e 'process.stdout.write("x".repeat(8192))'`,dir,{onData:chunk=>{retained+=chunk.length;}})).rejects.toMatchObject({code:'OUTPUT_LIMIT'});expect(retained).toBe(0);expect(await owner.close()).toBe(true);expect(await owner.close()).toBe(true);},6000);
   it('kills an ignoring child through one repeated cleanup and prevents its late writer',async()=>{const {OwnedProcesses}=await import('../src/pi-host.js');const dir=await root(),abort=new AbortController(),owner=new OwnedProcesses(abort.signal,performance.now()+8000,262144,5,{PATH:process.env.PATH??'',HOME:dir,TMPDIR:dir});const file=path.join(dir,'late');const command=`${JSON.stringify(process.execPath)} -e ${JSON.stringify(`process.on('SIGTERM',()=>{});setTimeout(()=>require('node:fs').writeFileSync(${JSON.stringify(file)},'late'),3000);setInterval(()=>{},1000)` )}`;const job=owner.operations().exec(command,dir,{onData:()=>{}});const rejected=job.catch(error=>error);await new Promise(resolve=>setTimeout(resolve,100));abort.abort();const one=owner.close(),two=owner.close();expect(one).toBe(two);expect(await one).toBe(true);await rejected;await expect(fs.lstat(file)).rejects.toThrow();},6000);
   it('implements public serialized credential modifications without file storage',async()=>{const {memoryCredentials}=await import('../src/pi-host.js');const store=memoryCredentials();let sequence='';await Promise.all([store.modify('selected',async()=>{await new Promise(resolve=>setTimeout(resolve,20));sequence+='a';return {type:'api_key',key:'secret'};}),store.modify('selected',async(current)=>{sequence+='b';expect(current?.type).toBe('api_key');return undefined;})]);expect(sequence).toBe('ab');expect(await store.read('selected')).toMatchObject({key:'secret'});await store.delete('selected');expect(await store.list()).toEqual([]);const abort=new AbortController();abort.abort();await expect(store.read('selected',{signal:abort.signal})).rejects.toMatchObject({code:'CANCELLED'});});
