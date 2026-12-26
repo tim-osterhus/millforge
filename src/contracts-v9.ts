@@ -16,6 +16,10 @@ export const extensions = {
     capability: 'tool-observer', field: 'tool_observer', package: '@millrace-ai/millforge', factory: 'createToolObserver',
     tools: [], handlers: ['tool_execution_end'],
   },
+  'pi-compaction/v1': {
+    capability: 'compaction', field: 'compaction', package: '@millrace-ai/millforge', factory: 'createCompactionGuard',
+    tools: [], handlers: ['session_before_compact', 'session_compact', 'session_compact_failed', 'context'],
+  },
   'pi-tool-search/v1': {
     capability: 'tool-search', field: 'tool_search', package: '@earendil-works/pi-coding-agent', factory: 'createToolSearchExtension',
     tools: ['tool_search'], handlers: [],
@@ -33,7 +37,18 @@ export interface ProfileV8 extends Omit<ProfileV7, 'schema' | 'mode' | 'runtime'
   tool_search?: {deferred: string[]};
   /** Flag a call once this many calls in a row have failed in the same way. */
   tool_observer?: {repeated_failures: number};
+  /** Let Pi summarize older messages before a request that would not leave `reserve_tokens` free. */
+  compaction?: CompactionPolicy;
 }
+export interface CompactionPolicy {
+  reserve_tokens: number;
+  /** Recent messages that stay as they are, in Pi's token estimate. */
+  keep_recent_tokens: number;
+  /** Most model requests that all summaries of one run may use. They also count as model requests of the run. */
+  summary_requests: number;
+}
+export const skipReasons = ['FINAL_RESERVE', 'FINISHED', 'SUMMARY_LIMIT', 'TRIGGER'] as const;
+export type SkipReason = typeof skipReasons[number];
 /** What the observer saw at the end of one call. `failures` counts equal failures in a row, including this one. */
 export type Observation = {status: 'observed' | 'failed'; failures: number | null; flagged: boolean; code: string | null};
 export type DeclaredTool = {name: string; schema_sha256: string; description_sha256: string};
@@ -55,7 +70,7 @@ export const initialTools = (profile: ProfileV8): string[] =>
 
 /** The v7 form with every native tool and no extension. The common checks and the provider binding use it. */
 export function portableProfile(profile: ProfileV8): ProfileV7 {
-  const {tool_search: _search, tool_observer: _observer, ...common} = profile;
+  const {tool_search: _search, tool_observer: _observer, compaction: _compaction, ...common} = profile;
   return {...common, schema: 'millforge-profile/v7', tools: [...profile.tools, ...deferredTools(profile)],
     runtime: {...profile.runtime, requires: requiredCapabilities(profile)}, capabilities: {extensions: [], packages: []}};
 }
@@ -82,6 +97,13 @@ export function validateProfileV8(value: unknown): ProfileV8 {
     if (!deferred.length || deferred.some(name => own.includes(name))) refuse('deferred must name at least one tool that is not in tools');
   }
   if (p.tool_observer !== undefined) integer(exact(p.tool_observer, ['repeated_failures']).repeated_failures, 2, 16);
+  if (p.compaction !== undefined) {
+    const policy = exact(p.compaction, ['reserve_tokens', 'keep_recent_tokens', 'summary_requests']), {context_tokens: window} = object(p.model);
+    if (window === null) refuse('compaction needs model.context_tokens');
+    const reserve = integer(policy.reserve_tokens, 1), keep = integer(policy.keep_recent_tokens, 1);
+    integer(policy.summary_requests, 1, 16);
+    if (reserve + keep >= integer(window)) refuse('reserve_tokens and keep_recent_tokens must leave room in model.context_tokens');
+  }
   const profile = p as unknown as ProfileV8;
   // `requires` follows from the profile, so an author cannot understate it.
   const requires = sorted([...requiredCapabilities(profile), ...selected.map(id => extensions[id].capability)]);
@@ -160,6 +182,22 @@ export function validateTraceV9(value: unknown, profile: ProfileV8, request: Req
     common = 'tool_end';
     payload = {call_id: call_id!, status: 'completed', text: '', truncated: false};
   }
+  else if (kind === 'compaction_skipped' || kind === 'compaction_start') {
+    if (!profile.compaction) refuse('a compaction without a policy');
+    const {trigger, requests, remaining, ...rest} = payload;
+    choice(trigger, ['manual', 'overflow', 'threshold']); integer(requests, 1, 2); integer(remaining);
+    if (kind === 'compaction_skipped') choice(exact(rest, ['reason']).reason, skipReasons);
+    else {
+      const start = exact(rest, ['tokens_before', 'split_turn', 'summarized_messages']);
+      integer(start.tokens_before); integer(start.summarized_messages, 1);
+      if (typeof start.split_turn !== 'boolean' || trigger !== 'threshold') refuse('invalid compaction start');
+    }
+  } else if (kind === 'compaction_end') {
+    const end = exact(payload, ['status', 'summary_sha256', 'summary_bytes']);
+    if (choice(end.status, ['completed', 'failed']) === 'completed') { digest(end.summary_sha256); integer(end.summary_bytes, 1); }
+    else if (end.summary_sha256 !== null || end.summary_bytes !== null) refuse('a failed compaction has no summary');
+  }
+  if (String(kind).startsWith('compaction_')) { common = 'output_partial'; payload = {text: ''}; }
   const checked = {...portableProfile(profile), tools: all};
   validateTraceV8({...envelope, kind: common!, payload, schema: 'millforge-trace/v8'}, checked, request, portableCapture(capture, profile));
   return trace as unknown as TraceV9;
@@ -174,10 +212,13 @@ export function validateResultV9(value: unknown, profile: ProfileV8, request: Re
 
 /** Follow exposure through a saved trace: each request declares exactly the tools exposed before it, and nothing else ran. */
 export function reconcileExposure(trace: readonly Trace[], profile: ProfileV8): void {
-  let declared = new Set(initialTools(profile)), next = new Set(declared), search: string | undefined, name = '', ended: Obj | undefined;
+  let declared = new Set(initialTools(profile)), next = new Set(declared), search: string | undefined, name = '', ended: Obj | undefined, summarizing = false;
   for (const {kind, payload} of trace) {
     if (kind !== 'tools_exposed' && kind !== 'tool_end') ended = undefined;
-    if (kind === 'provider_payload') {
+    if (kind === 'compaction_start' || kind === 'compaction_end') summarizing = kind === 'compaction_start';
+    if (kind === 'provider_payload' && summarizing) {
+      if ((payload.declared_tools as string[]).length) refuse('a summary request declared tools');
+    } else if (kind === 'provider_payload') {
       declared = new Set(next);
       if (!same(sorted(payload.declared_tools as string[]), sorted([...declared]))) refuse('a request declared other tools than the trace exposed');
     } else if (kind === 'tool_start') {
@@ -196,6 +237,35 @@ export function reconcileExposure(trace: readonly Trace[], profile: ProfileV8): 
   }
 }
 
+/** Follow compaction through a saved trace: the budget at each decision, and exactly the planned summary requests. */
+export function reconcileCompactions(trace: readonly Trace[], profile: ProfileV8, requestLimit: number): void {
+  if (!profile.compaction) return;
+  let used = 0, spent = 0, running: {requests: number; first: number} | undefined, resumed = true;
+  for (const {kind, payload} of trace) {
+    if (kind === 'model_start') { used++; if (!running) resumed = true; }
+    if (kind === 'compaction_skipped' || kind === 'compaction_start') {
+      const requests = Number(payload.requests), left = requestLimit - used;
+      if (running || payload.remaining !== left) refuse('a compaction decision differs from the saved requests');
+      const allowed = left > requests && spent + requests <= profile.compaction.summary_requests;
+      if (kind === 'compaction_start') {
+        if (!allowed) refuse('a compaction exceeded its budget');
+        running = {requests, first: used};
+        spent += requests;
+      } else if (payload.reason === 'FINAL_RESERVE' && left > requests || payload.reason === 'SUMMARY_LIMIT' && spent + requests <= profile.compaction.summary_requests) {
+        refuse('a compaction was skipped without the recorded reason');
+      }
+    } else if (kind === 'compaction_end') {
+      if (!running) refuse('orphan compaction end');
+      const sent = used - running.first;
+      if (sent > running.requests || payload.status === 'completed' && sent !== running.requests) refuse('a compaction used another number of requests');
+      resumed = payload.status !== 'completed';
+      running = undefined;
+    } else if (running && !['model_start', 'provider_payload', 'http_attempt', 'model_end', 'output_partial'].includes(kind)) {
+      if (kind === 'terminal' && payload.status !== 'completed') running = undefined;
+      else refuse('a compaction did not finish');
+    } else if (kind === 'terminal' && payload.status === 'completed' && !resumed) refuse('no request followed a compaction');
+  }
+}
 export type FailureRun = {key: string; count: number};
 /** Continue or end a run of equal failures: the same tool and the same first 4,096 characters of its result. */
 export function nextFailure(previous: FailureRun | undefined, name: string, failed: boolean, text: string): FailureRun | undefined {

@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import {openSync,writeSync,closeSync} from 'node:fs';
 import {type Artifact,type Capture,type Json,type Obj,type Profile,type Request,type Result,type Trace,bytes,canonical,currentRuntimeGuards,object,parseJson,refuse,relative,tightenLimits,validateCapture,validateRequest,validateResult,validateTrace} from './contracts.js';
 import {decimalBytes,queryDiagnostic,requestQuery} from './contracts-v7.js';
-import {type Advisories,reconcileExposure,reconcileObservations} from './contracts-v9.js';
+import {type Advisories,reconcileCompactions,reconcileExposure,reconcileObservations} from './contracts-v9.js';
 import {type LoadedProfile,atomicNew,checkedPath,hash,loadProfile,regularFile,writeExclusive} from './profile.js';
 // Worst-case six-byte JSON escaping plus bounded lists/metadata fits 32 MiB.
 const MAX_RECORD_BYTES=32*1024*1024;
@@ -158,7 +158,7 @@ async function validateSaved(dir:string,b:Boundary,result:Result):Promise<Trace[
   if((v4||python)&&(activeTool!==null||children.size)&&result.closure.tools==='closed')refuse('pending tools require nonclosed closure');
   if(models!==result.counts.model_requests||tools!==result.counts.tool_calls||toolBytes+spillBytes>b.capture.limits.tool_output_bytes||partialBytes>b.capture.limits.output_bytes||partialBytes>Number(result.counts.output_bytes))refuse('trace count or aggregate output mismatch');
   if(result.status==='completed'&&(activeModel!==null||activeTool!==null||v4&&(children.size>0||unclosedJoin)||unsettledPython||lastStop!=='normal'||models<1))refuse('completed trace has unsettled work or invalid finish');
-  if(profile.schema==='millforge-profile/v8'){reconcileExposure(trace,profile);reconcileObservations(trace,profile);}
+  if(profile.schema==='millforge-profile/v8'){reconcileExposure(trace,profile);reconcileObservations(trace,profile);reconcileCompactions(trace,profile,b.capture.limits.model_requests);}
   if(v7)reconcileQueryTrace(trace,b.capture,result,partialBytes);
   const outputBytes=result.output===null?0:bytes(typeof result.output==='string'?result.output:canonical(result.output));if(outputBytes>Number(result.counts.output_bytes))refuse('output byte count is too small');return trace;
 }

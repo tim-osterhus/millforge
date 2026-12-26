@@ -11,15 +11,15 @@ const toolResults = (context: TranscriptContext) => context.messages.filter(mess
 export const resultText = (context: TranscriptContext): string => toolResults(context).at(-1)!.content.map(part => part.type === 'text' ? part.text : '').join('\n');
 
 /** Runs one prompt. `declared` holds the tools of every request, as the model receives them. */
-export async function converse(root: string, turns: Turn[], options: {tools: string[]; active?: string[]; customTools?: pi.ToolDefinition[]; extensions?: pi.ExtensionFactory[]}) {
-  const faux = fauxProvider(), declared: {name: string; bytes: number}[][] = [], dir = path.join(root, 'agent');
+export async function converse(root: string, turns: Turn[], options: {tools: string[]; active?: string[]; customTools?: pi.ToolDefinition[]; extensions?: pi.ExtensionFactory[]; prompts?: string[]; compaction?: pi.CompactionSettings; contextWindow?: number}) {
+  const faux = fauxProvider(options.contextWindow ? {models: [{id: 'faux', contextWindow: options.contextWindow, maxTokens: 1024}]} : {}), declared: {name: string; bytes: number}[][] = [], dir = path.join(root, 'agent');
   await fs.mkdir(dir, {recursive: true});
   faux.setResponses(turns.map((turn, index): FauxResponseStep => context => {
     declared.push(getCurrentTools(context.messages).map(tool => ({name: tool.name, bytes: Buffer.byteLength(JSON.stringify({name: tool.name, description: tool.description, parameters: tool.parameters}))})));
     const reply = typeof turn === 'function' ? turn(context) : turn;
     return typeof reply === 'string' ? fauxAssistantMessage(reply) : fauxAssistantMessage(reply.map(([name, args], at) => fauxToolCall(name, args, {id: `call-${index}-${at}`})), {stopReason: 'toolUse'});
   }));
-  const modelRuntime = await pi.ModelRuntime.create({modelsPath: null, refreshOnCreate: false, allowModelNetwork: false}), settingsManager = pi.SettingsManager.inMemory({retry: {enabled: false}, compaction: {enabled: false}});
+  const modelRuntime = await pi.ModelRuntime.create({modelsPath: null, refreshOnCreate: false, allowModelNetwork: false}), settingsManager = pi.SettingsManager.inMemory({retry: {enabled: false}, compaction: options.compaction ?? {enabled: false}});
   modelRuntime.registerNativeProvider(faux.provider);
   await modelRuntime.setRuntimeApiKey(faux.getModel().provider, 'none');
   const resourceLoader = new pi.DefaultResourceLoader({cwd: dir, agentDir: dir, settingsManager, noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
@@ -28,7 +28,7 @@ export async function converse(root: string, turns: Turn[], options: {tools: str
   const {session} = await pi.createAgentSession({cwd: root, agentDir: dir, modelRuntime, model: faux.getModel(), tools: options.tools, customTools: options.customTools ?? [], resourceLoader, settingsManager, sessionManager: pi.SessionManager.inMemory(root)});
   try {
     session.setActiveToolsByName(options.active ?? options.tools);
-    await session.prompt('Answer with the lookup.');
+    for (const prompt of options.prompts ?? ['Answer with the lookup.']) await session.prompt(prompt);
     const last = session.messages.at(-1)!;
     return {declared, names: declared.map(tools => tools.map(tool => tool.name).sort()), requests: faux.state.callCount,
       text: last.role === 'assistant' ? last.content.map(part => part.type === 'text' ? part.text : '').join('') : '',

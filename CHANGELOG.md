@@ -10,6 +10,7 @@
 - Report `LIMIT_EXHAUSTED` when an ordinary agent reaches its tool call limit. A later event of the stopped run could replace it with `TOOL_ERROR: orphan tool result`.
 - Add profile v8 and its v9 records for agents that select reviewed Pi extensions. The first is `pi-tool-search/v1`, which declares chosen native tools only after the model searches for them.
 - Add `millforge-tool-observer/v1`, which records repeated tool failures without changing a result or a request. `inspect` lists them.
+- Add `pi-compaction/v1`, which lets Pi summarize older messages in a finite run. Each summary request counts against the run's limits, and one request is kept for the answer. It is off by default.
 - Bundle optimizer 0.1.3, paired with this version. Older records and campaigns remain readable.
 - Keep the source of both Python sidecars in the repository, with a script that rebuilds the released 0.2.2 archives. Their files have not changed.
 

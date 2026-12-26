@@ -280,6 +280,7 @@ directory or project for others.
 | Extension | Field | Capability | What it adds |
 | --- | --- | --- | --- |
 | `millforge-tool-observer/v1` | `tool_observer` | `tool-observer` | Records when tool calls keep failing in the same way. |
+| `pi-compaction/v1` | `compaction` | `compaction` | Lets Pi summarize older messages when the context fills up. |
 | `pi-tool-search/v1` | `tool_search` | `tool-search` | Declares some tools only after the model searches for them. |
 
 Version 8 runs only with the default Pi, through `millforge run`, with the
@@ -346,6 +347,42 @@ under `advisories`. If the observer fails or takes longer than 250 ms, the
 observation has the status `failed` with `ERROR` or `TIMEOUT`, the count starts
 again and the run continues. A call that was stopped is recorded as `CANCELLED`.
 
+### Compaction
+
+```json
+"capabilities": {"extensions": ["pi-compaction/v1"], "packages": []},
+"compaction": {"reserve_tokens": 16000, "keep_recent_tokens": 20000, "summary_requests": 4}
+```
+
+Compaction is off unless a profile selects it. When the next request would leave
+fewer than `reserve_tokens` free in `model.context_tokens`, Pi asks the model to
+summarize the older messages and continues with that summary. Token counts are Pi's
+estimates. Set `reserve_tokens` above `max_output_tokens`.
+
+- The system prompt stays as it is. Every later request also has the original task
+  word for word. About `keep_recent_tokens` of recent messages stay, and tool calls
+  stay with their results. Everything else is only as good as the summary.
+- A summary is a normal model request. It counts against `model_requests` and its
+  text against `output_bytes`. All summaries of a run together can use at most
+  `summary_requests`.
+- Pi can need two requests for one summary. Millforge knows the number before the
+  first is sent, and skips the compaction if they would not leave a request for the
+  answer.
+- There are no retries. If the provider fails or cuts off a summary, the run ends
+  with that error. Cancelling also stops a summary.
+- Only this trigger is used. A length stop or a context overflow ends the run as it
+  does without compaction, and nothing is summarized after the final answer.
+
+The trace has `compaction_start` and `compaction_end` around the summary requests,
+or `compaction_skipped` with the reason: `FINAL_RESERVE`, `SUMMARY_LIMIT`,
+`FINISHED` or `TRIGGER`. The full tool results stay in the trace. `inspect` checks
+the budget and the number of requests again.
+
+In a scripted task with an 8,000-token window, the run without compaction failed.
+With it, the run finished and still used a fact from the first file. It made 13
+requests instead of the 10 needed with a large window. No real model has been
+tested, so check how well yours summarizes before you rely on it.
+
 ### Adding another extension
 
 There is no general plugin interface. Each extension is reviewed and added to the
@@ -354,6 +391,7 @@ tools and handlers it may register:
 
 - **Tool search** uses Pi's factory and one new kind of evidence, the exposed tools.
 - **The tool observer** is Millforge's own factory with one handler and no tools.
+- **Compaction** turns on Pi's own setting, with a Millforge factory that guards it.
 - **Codemode** uses Pi's factory in profile v3. Its nested calls need their own
   budgets and records, so it is not one more row in this table.
 

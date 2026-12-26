@@ -15,6 +15,7 @@ import {recheckRuntime,trialFetch} from './runtime-admission.js';
 import {type ExtensionId,deferredTools,initialTools,portableProfile,selects} from './contracts-v9.js';
 import {ToolExposure,deferredDefinitions,extensionCapture,loadExtensions} from './extension-host.js';
 import {createToolObserver} from './tool-observer.js';
+import {createCompactionGuard} from './compaction.js';
 import {ordinaryProfile} from './contracts-v8.js';
 import {groupExists,signalGroup} from './process-group.js';
 import {CodemodeGuard,assertCodemodeRoots,codemodeDeclarations,materializeCodemode} from './codemode-host.js';
@@ -152,7 +153,10 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
   let binding:Awaited<ReturnType<typeof createBinding>>|undefined;
   const redact=(value:Json):Json=>{if(typeof value==='string'){for(const secret of [binding?.oauthLease?.credential.access,binding?.oauthLease?.credential.refresh,input.credential].filter((x):x is string=>!!x).sort((a,b)=>b.length-a.length))value=value.split(secret).join('[redacted]');return value;}return Array.isArray(value)?value.map(redact):value!==null&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,v])=>[key,redact(v)])):value;};
   const observer=extended?.tool_observer?createToolObserver({threshold:extended.tool_observer.repeated_failures,signal:controller.signal,redact:text=>redact(text) as string}):undefined;
-  const emit=(kind:string,payload:Obj):void=>{payload=redact(payload) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');if(problem&&!['model_end','tool_end','tool_observation',...(codemode?['nested_join']:[])].includes(kind))throw problem;if(kind==='tool_end'){const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');toolBytes+=size;processes?.retainText(toolBytes);}if(kind==='output_partial'){const size=bytes(String(payload.text));if(outputBytes+size>limits.output_bytes)refuse('assistant output exceeds ceiling','OUTPUT_LIMIT');outputBytes+=size;}trace.append(kind,payload);};
+  const emit=(kind:string,payload:Obj):void=>{payload=redact(payload) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');if(problem&&!['model_end','tool_end','tool_observation','compaction_end',...(codemode?['nested_join']:[])].includes(kind))throw problem;if(kind==='tool_end'){const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');toolBytes+=size;processes?.retainText(toolBytes);}if(kind==='output_partial'){const size=bytes(String(payload.text));if(outputBytes+size>limits.output_bytes)refuse('assistant output exceeds ceiling','OUTPUT_LIMIT');outputBytes+=size;}trace.append(kind,payload);};
+  const plainTask=[...input.request.context,input.request.task].join('\n\n');
+  const compaction=extended?.compaction?createCompactionGuard({policy:extended.compaction,task:plainTask,remaining:()=>limits.model_requests-(trace?.modelStarts??0),emit,
+    fail:error=>{problem??=publicError(error);controller.abort();}}):undefined;
   const emitEnd=(payload:Obj,join?:Obj):void=>{
     payload=redact(payload) as Obj;if(join)join=redact(join) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');
     const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');
@@ -302,7 +306,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     }catch(error){problem??=publicError(error);controller.abort();throw problem;}
   };
   try{
-    binding=await createBinding({profile:portable?ordinaryProfile(portable):loaded.profile as Exclude<Profile,ProfileV7|ProfileV8>,...(exposure?{onTools:(names:string[])=>exposure.request(names)}:{}),sourceCommit:evidence.pi.source_commit,...(evidence.trial_origin?{fetch:trialFetch(evidence.trial_origin)}:{}),limits,signal:controller.signal,deadline,onTrace:emit,profileDigest:loaded.digest,...(query?{queryRootAllowed:()=>{observeStop();return !problem&&pending.size===0;}}:{}),...(pythonObserver?{pythonObserver}:{}),...(getCredential?{getCredential:async()=>{const value=await getCredential();if(value===undefined)delete input.credential;else input.credential=value;return value;}}:{}),...(input.authHome?{authHome:input.authHome}:{}),...(input.credential===undefined?{}:{credential:input.credential})});
+    binding=await createBinding({profile:portable?ordinaryProfile(portable):loaded.profile as Exclude<Profile,ProfileV7|ProfileV8>,...(exposure?{onTools:(names:string[])=>{if(!compaction?.active())exposure.request(names);else if(names.length)refuse('a summary request declares tools','INCOMPATIBLE_ROUTE');}}:{}),sourceCommit:evidence.pi.source_commit,...(evidence.trial_origin?{fetch:trialFetch(evidence.trial_origin)}:{}),limits,signal:controller.signal,deadline,onTrace:emit,profileDigest:loaded.digest,...(query?{queryRootAllowed:()=>{observeStop();return !problem&&pending.size===0;}}:{}),...(pythonObserver?{pythonObserver}:{}),...(getCredential?{getCredential:async()=>{const value=await getCredential();if(value===undefined)delete input.credential;else input.credential=value;return value;}}:{}),...(input.authHome?{authHome:input.authHome}:{}),...(input.credential===undefined?{}:{credential:input.credential})});
     if(successor)run=await publishPreparedInputs(run);
     let prompt=loaded.profile.instructions,schemas:{name:string;sha256:string}[]=[],names:string[]=[];
     if(loaded.profile.mode==='agent'){
@@ -321,6 +325,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
       if(extended){
         const factories=new Map<ExtensionId,ExtensionFactory>();
         if(observer)factories.set('millforge-tool-observer/v1',observer.factory);
+        if(compaction)factories.set('pi-compaction/v1',compaction.factory);
         if(selects(extended,'pi-tool-search/v1'))factories.set('pi-tool-search/v1',pi.createToolSearchExtension());
         const loader=await loadExtensions(pi,path.join(input.dir,'pi'),factories);resources.getExtensions=()=>loader.getExtensions();resources.reload=()=>loader.reload();
       }
@@ -330,7 +335,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
         const deferred=deferredTools(extended),bash=deferred.includes('bash')?[pi.createBashToolDefinition(input.request.workspace!,{operations:processes.operations(),exposeSessionEnvironment:false}) as unknown as ToolDefinition]:[];
         customTools.push(...bash.map(tool=>({...tool,exposure:'deferred' as const})),...deferredDefinitions(pi,deferred.filter(name=>name!=='bash'),input.request.workspace!));
       }
-      ({session}=await pi.createAgentSession({cwd:input.request.workspace!,agentDir:path.join(input.dir,'pi'),modelRuntime:runtime,model:binding.model,thinkingLevel:binding.thinkingLevel??'off',scopedModels:[{model:binding.model,thinkingLevel:binding.thinkingLevel??'off'}],tools:extended?[...initialTools(extended),...deferredTools(extended)]:codemode?[...loaded.profile.tools,'codemode']:loaded.profile.tools,customTools,resourceLoader:resources,sessionManager:pi.SessionManager.inMemory(input.request.workspace!),settingsManager:pi.SettingsManager.inMemory({retry:{enabled:false,maxRetries:0,provider:{maxRetries:0}},compaction:{enabled:false},cacheWarming:'off'},codemode||python||extended?{projectTrusted:false}:{})}));
+      ({session}=await pi.createAgentSession({cwd:input.request.workspace!,agentDir:path.join(input.dir,'pi'),modelRuntime:runtime,model:binding.model,thinkingLevel:binding.thinkingLevel??'off',scopedModels:[{model:binding.model,thinkingLevel:binding.thinkingLevel??'off'}],tools:extended?[...initialTools(extended),...deferredTools(extended)]:codemode?[...loaded.profile.tools,'codemode']:loaded.profile.tools,customTools,resourceLoader:resources,sessionManager:pi.SessionManager.inMemory(input.request.workspace!),settingsManager:pi.SettingsManager.inMemory({retry:{enabled:false,maxRetries:0,provider:{maxRetries:0}},compaction:extended?.compaction?{enabled:true,reserveTokens:extended.compaction.reserve_tokens,keepRecentTokens:extended.compaction.keep_recent_tokens}:{enabled:false},cacheWarming:'off'},codemode||python||extended?{projectTrusted:false}:{})}));
       const scoped=session.scopedModels[0];if(successor&&(session.thinkingLevel!==binding.thinkingLevel||session.scopedModels.length!==1||!scoped||scoped.thinkingLevel!==binding.thinkingLevel||canonical(scoped.model as unknown as Obj)!==canonical(binding.model as unknown as Obj)))refuse('native session reasoning/model differs from admission','UNSUPPORTED_CAPABILITY');
       // Pi activates every allowed name at first. The deferred tools stay registered, but only a search may declare them.
       if(extended)session.setActiveToolsByName(initialTools(extended));
@@ -382,7 +387,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
       if(!query||pending.size===0)void clean();
     };controller.signal.addEventListener('abort',abortCleanup,{once:true});
     if(controller.signal.aborted||performance.now()>=deadline)refuse(signal.aborted?'invocation cancelled':'work deadline expired',signal.aborted?'CANCELLED':'TIMEOUT');
-    const task=context?contextPrompt(input.request.task,context):[...input.request.context,input.request.task].join('\n\n');let finalText:string;
+    const task=context?contextPrompt(input.request.task,context):plainTask;let finalText:string;
     if(session){
       await session.prompt(task,{expandPromptTemplates:false});await session.waitForIdle();idle=session.isIdle;
       if(problem)throw problem;if(!settled||!idle||session.pendingMessageCount||pending.size||guard&&!guard.recordsClosed||session.agent.state.pendingToolCalls.size)refuse('session did not settle','CLOSURE_UNCERTAIN');
