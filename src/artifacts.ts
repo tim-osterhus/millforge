@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import {openSync,writeSync,closeSync} from 'node:fs';
 import {type Artifact,type Capture,type Json,type Obj,type Profile,type Request,type Result,type Trace,bytes,canonical,currentRuntimeGuards,object,parseJson,refuse,relative,tightenLimits,validateCapture,validateRequest,validateResult,validateTrace} from './contracts.js';
 import {decimalBytes,queryDiagnostic,requestQuery} from './contracts-v7.js';
-import {reconcileExposure} from './contracts-v9.js';
+import {type Advisories,reconcileExposure,reconcileObservations} from './contracts-v9.js';
 import {type LoadedProfile,atomicNew,checkedPath,hash,loadProfile,regularFile,writeExclusive} from './profile.js';
 // Worst-case six-byte JSON escaping plus bounded lists/metadata fits 32 MiB.
 const MAX_RECORD_BYTES=32*1024*1024;
@@ -158,7 +158,7 @@ async function validateSaved(dir:string,b:Boundary,result:Result):Promise<Trace[
   if((v4||python)&&(activeTool!==null||children.size)&&result.closure.tools==='closed')refuse('pending tools require nonclosed closure');
   if(models!==result.counts.model_requests||tools!==result.counts.tool_calls||toolBytes+spillBytes>b.capture.limits.tool_output_bytes||partialBytes>b.capture.limits.output_bytes||partialBytes>Number(result.counts.output_bytes))refuse('trace count or aggregate output mismatch');
   if(result.status==='completed'&&(activeModel!==null||activeTool!==null||v4&&(children.size>0||unclosedJoin)||unsettledPython||lastStop!=='normal'||models<1))refuse('completed trace has unsettled work or invalid finish');
-  if(profile.schema==='millforge-profile/v8')reconcileExposure(trace,profile);
+  if(profile.schema==='millforge-profile/v8'){reconcileExposure(trace,profile);reconcileObservations(trace,profile);}
   if(v7)reconcileQueryTrace(trace,b.capture,result,partialBytes);
   const outputBytes=result.output===null?0:bytes(typeof result.output==='string'?result.output:canonical(result.output));if(outputBytes>Number(result.counts.output_bytes))refuse('output byte count is too small');return trace;
 }
@@ -322,7 +322,9 @@ export async function publishResult(dir:string,value:unknown):Promise<Result>{
   const b=await boundary(dir);const result=validateResult(value,b.profile.profile,b.request,b.capture);await validateSaved(dir,b,result);const encoded=JSON.stringify(result)+'\n';if(b.capture.runtime_guards&&bytes(encoded)>Number(b.capture.runtime_guards.encoded_record_bytes))refuse('encoded result exceeds host guard','OUTPUT_LIMIT');await atomicNew(path.join(dir,'result.json'),encoded);return result;
 }
 /** Inspect only saved owned bytes. It never relaunches, probes or repairs a run. */
-export async function inspectRun(dir:string):Promise<{result:Result;capture:Capture;trace_records:number}>{
+export async function inspectRun(dir:string):Promise<{result:Result;capture:Capture;trace_records:number;advisories?:Advisories}>{
   const b=await boundary(dir);const limit=b.capture.schema==='millforge-capture/v5'||b.capture.schema==='millforge-capture/v6'||b.capture.schema==='millforge-capture/v7'?Number(b.capture.runtime_guards!.encoded_record_bytes):MAX_RECORD_BYTES;
-  const result=validateResult(parseJson(await regularFile(await checkedPath(dir,'result.json'),limit)),b.profile.profile,b.request,b.capture);const trace=await validateSaved(dir,b,result);return {result,capture:b.capture,trace_records:trace.length};
+  const result=validateResult(parseJson(await regularFile(await checkedPath(dir,'result.json'),limit)),b.profile.profile,b.request,b.capture);const trace=await validateSaved(dir,b,result);
+  const profile=b.profile.profile,advisories=profile.schema==='millforge-profile/v8'?reconcileObservations(trace,profile):undefined;
+  return {result,capture:b.capture,trace_records:trace.length,...(advisories?{advisories}:{})};
 }

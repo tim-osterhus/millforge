@@ -12,6 +12,10 @@ import {
  * The capability name keeps it on the default SDK until it has offline checks for another one.
  */
 export const extensions = {
+  'millforge-tool-observer/v1': {
+    capability: 'tool-observer', field: 'tool_observer', package: '@millrace-ai/millforge', factory: 'createToolObserver',
+    tools: [], handlers: ['tool_execution_end'],
+  },
   'pi-tool-search/v1': {
     capability: 'tool-search', field: 'tool_search', package: '@earendil-works/pi-coding-agent', factory: 'createToolSearchExtension',
     tools: ['tool_search'], handlers: [],
@@ -27,7 +31,11 @@ export interface ProfileV8 extends Omit<ProfileV7, 'schema' | 'mode' | 'runtime'
   capabilities: {extensions: ExtensionId[]; packages: []};
   /** Tools the model must find with `tool_search` before it can call them. */
   tool_search?: {deferred: string[]};
+  /** Flag a call once this many calls in a row have failed in the same way. */
+  tool_observer?: {repeated_failures: number};
 }
+/** What the observer saw at the end of one call. `failures` counts equal failures in a row, including this one. */
+export type Observation = {status: 'observed' | 'failed'; failures: number | null; flagged: boolean; code: string | null};
 export type DeclaredTool = {name: string; schema_sha256: string; description_sha256: string};
 export interface CaptureV9 extends Omit<CaptureV8, 'schema'> {
   schema: 'millforge-capture/v9';
@@ -47,7 +55,7 @@ export const initialTools = (profile: ProfileV8): string[] =>
 
 /** The v7 form with every native tool and no extension. The common checks and the provider binding use it. */
 export function portableProfile(profile: ProfileV8): ProfileV7 {
-  const {tool_search: _search, ...common} = profile;
+  const {tool_search: _search, tool_observer: _observer, ...common} = profile;
   return {...common, schema: 'millforge-profile/v7', tools: [...profile.tools, ...deferredTools(profile)],
     runtime: {...profile.runtime, requires: requiredCapabilities(profile)}, capabilities: {extensions: [], packages: []}};
 }
@@ -73,6 +81,7 @@ export function validateProfileV8(value: unknown): ProfileV8 {
     const deferred = uniqueStrings(exact(p.tool_search, ['deferred']).deferred, tools.length, item => choice(item, tools));
     if (!deferred.length || deferred.some(name => own.includes(name))) refuse('deferred must name at least one tool that is not in tools');
   }
+  if (p.tool_observer !== undefined) integer(exact(p.tool_observer, ['repeated_failures']).repeated_failures, 2, 16);
   const profile = p as unknown as ProfileV8;
   // `requires` follows from the profile, so an author cannot understate it.
   const requires = sorted([...requiredCapabilities(profile), ...selected.map(id => extensions[id].capability)]);
@@ -143,6 +152,13 @@ export function validateTraceV9(value: unknown, profile: ProfileV8, request: Req
     digest(event.system_prompt_sha256);
     common = 'tool_end';
     payload = {call_id: event.call_id!, status: 'completed', text: '', truncated: false};
+  } else if (kind === 'tool_observation') {
+    const {call_id, ...rest} = exact(payload, ['call_id', 'status', 'failures', 'flagged', 'code']), threshold = profile.tool_observer?.repeated_failures;
+    const observed = rest.status === 'observed' && rest.code === null && Number.isSafeInteger(rest.failures) && Number(rest.failures) >= 0;
+    const failed = rest.status === 'failed' && rest.failures === null && ['CANCELLED', 'ERROR', 'TIMEOUT'].includes(String(rest.code));
+    if (threshold === undefined || !(observed || failed) || rest.flagged !== (observed && Number(rest.failures) >= threshold)) refuse('invalid tool observation');
+    common = 'tool_end';
+    payload = {call_id: call_id!, status: 'completed', text: '', truncated: false};
   }
   const checked = {...portableProfile(profile), tools: all};
   validateTraceV8({...envelope, kind: common!, payload, schema: 'millforge-trace/v8'}, checked, request, portableCapture(capture, profile));
@@ -178,6 +194,38 @@ export function reconcileExposure(trace: readonly Trace[], profile: ProfileV8): 
       ended = undefined;
     }
   }
+}
+
+export type FailureRun = {key: string; count: number};
+/** Continue or end a run of equal failures: the same tool and the same first 4,096 characters of its result. */
+export function nextFailure(previous: FailureRun | undefined, name: string, failed: boolean, text: string): FailureRun | undefined {
+  if (!failed) return undefined;
+  const key = name + '\0' + text.slice(0, 4096);
+  return {key, count: previous?.key === key ? previous.count + 1 : 1};
+}
+export type Advisories = {repeated_failures: Obj[]; observer_failures: number};
+/** Repeat the observer's count from the saved calls. Every call has one observation, unless the run was stopped. */
+export function reconcileObservations(trace: readonly Trace[], profile: ProfileV8): Advisories | undefined {
+  if (!profile.tool_observer) return undefined;
+  const found: Advisories = {repeated_failures: [], observer_failures: 0}, completed = trace.some(item => item.kind === 'terminal' && item.payload.status === 'completed');
+  let run: FailureRun | undefined, name = '', ended: Obj | undefined;
+  for (const {kind, payload} of trace) {
+    if (kind === 'tool_start') name = String(payload.name);
+    if (kind === 'tool_end') ended = payload;
+    else if (kind === 'tool_observation') {
+      if (!ended || ended.call_id !== payload.call_id) refuse('an observation does not follow its tool call');
+      const expected = nextFailure(run, name, ended.status !== 'completed', String(ended.text));
+      ended = undefined;
+      run = payload.status === 'observed' ? expected : undefined;
+      if (payload.status === 'failed') found.observer_failures++;
+      else if (payload.failures !== (expected?.count ?? 0)) refuse('an observation differs from the saved tool calls');
+      if (payload.flagged) found.repeated_failures.push({call_id: payload.call_id!, name, failures: payload.failures!});
+    } else if (ended && kind !== 'tools_exposed') {
+      if (completed) refuse('a tool call has no observation');
+      ended = undefined;
+    }
+  }
+  return found;
 }
 
 /** Names and encoded size of the tools in one outgoing request. */

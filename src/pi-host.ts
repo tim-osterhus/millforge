@@ -14,6 +14,7 @@ import {millforgeVersion} from './versions.js';
 import {recheckRuntime,trialFetch} from './runtime-admission.js';
 import {type ExtensionId,deferredTools,initialTools,portableProfile,selects} from './contracts-v9.js';
 import {ToolExposure,deferredDefinitions,extensionCapture,loadExtensions} from './extension-host.js';
+import {createToolObserver} from './tool-observer.js';
 import {ordinaryProfile} from './contracts-v8.js';
 import {groupExists,signalGroup} from './process-group.js';
 import {CodemodeGuard,assertCodemodeRoots,codemodeDeclarations,materializeCodemode} from './codemode-host.js';
@@ -150,7 +151,8 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
   })();
   let binding:Awaited<ReturnType<typeof createBinding>>|undefined;
   const redact=(value:Json):Json=>{if(typeof value==='string'){for(const secret of [binding?.oauthLease?.credential.access,binding?.oauthLease?.credential.refresh,input.credential].filter((x):x is string=>!!x).sort((a,b)=>b.length-a.length))value=value.split(secret).join('[redacted]');return value;}return Array.isArray(value)?value.map(redact):value!==null&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,v])=>[key,redact(v)])):value;};
-  const emit=(kind:string,payload:Obj):void=>{payload=redact(payload) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');if(problem&&!['model_end','tool_end',...(codemode?['nested_join']:[])].includes(kind))throw problem;if(kind==='tool_end'){const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');toolBytes+=size;processes?.retainText(toolBytes);}if(kind==='output_partial'){const size=bytes(String(payload.text));if(outputBytes+size>limits.output_bytes)refuse('assistant output exceeds ceiling','OUTPUT_LIMIT');outputBytes+=size;}trace.append(kind,payload);};
+  const observer=extended?.tool_observer?createToolObserver({threshold:extended.tool_observer.repeated_failures,signal:controller.signal,redact:text=>redact(text) as string}):undefined;
+  const emit=(kind:string,payload:Obj):void=>{payload=redact(payload) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');if(problem&&!['model_end','tool_end','tool_observation',...(codemode?['nested_join']:[])].includes(kind))throw problem;if(kind==='tool_end'){const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');toolBytes+=size;processes?.retainText(toolBytes);}if(kind==='output_partial'){const size=bytes(String(payload.text));if(outputBytes+size>limits.output_bytes)refuse('assistant output exceeds ceiling','OUTPUT_LIMIT');outputBytes+=size;}trace.append(kind,payload);};
   const emitEnd=(payload:Obj,join?:Obj):void=>{
     payload=redact(payload) as Obj;if(join)join=redact(join) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');
     const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');
@@ -318,6 +320,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
       }
       if(extended){
         const factories=new Map<ExtensionId,ExtensionFactory>();
+        if(observer)factories.set('millforge-tool-observer/v1',observer.factory);
         if(selects(extended,'pi-tool-search/v1'))factories.set('pi-tool-search/v1',pi.createToolSearchExtension());
         const loader=await loadExtensions(pi,path.join(input.dir,'pi'),factories);resources.getExtensions=()=>loader.getExtensions();resources.reload=()=>loader.reload();
       }
@@ -367,6 +370,8 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
           const content=(event.result as {content?:{type:string;text?:string}[]}).content??[];const text=content.filter(c=>c.type==='text').map(c=>c.text??'').join('\n');
           emit('tool_end',{call_id:event.toolCallId,status:problem?.code==='TIMEOUT'?'timeout':event.isError?'failed':'completed',text,truncated:nativeTruncated(event.toolName,event.result)});pending.delete(event.toolCallId);
           if(exposure&&event.toolName==='tool_search'&&!event.isError&&!problem){const names=exposure.loaded(event.result);if(names.length)emit('tools_exposed',{call_id:event.toolCallId,names,system_prompt_sha256:hash(session!.systemPrompt)});}
+          // A call that was stopped has no comparable result.
+          if(observer){const seen=observer.take(event.toolCallId);emit('tool_observation',{call_id:event.toolCallId,...(problem?{status:'failed',failures:null,flagged:false,code:'CANCELLED'}:seen)});}
         }
       }catch(error){problem??=publicError(error);controller.abort();}});
     }else{prompt=[prompt,...loaded.profile.assets.map(a=>loaded.assets.get(a.path)!.toString('utf8'))].filter(Boolean).join('\n\n');}

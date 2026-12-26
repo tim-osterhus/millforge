@@ -274,12 +274,12 @@ its capability in `runtime.requires`. Millforge refuses unknown names, missing o
 extra fields, packages and combinations that it has not reviewed.
 
 An extension is code with the same access as Millforge itself. Selecting it is a
-decision to trust it, not a sandbox. Millforge loads only the factories below from
-the installed Pi, checks what each one registered, and never searches your home
+decision to trust it, not a sandbox. Millforge loads only the factories below, checks what each one registered, and never searches your home
 directory or project for others.
 
 | Extension | Field | Capability | What it adds |
 | --- | --- | --- | --- |
+| `millforge-tool-observer/v1` | `tool_observer` | `tool-observer` | Records when tool calls keep failing in the same way. |
 | `pi-tool-search/v1` | `tool_search` | `tool-search` | Declares some tools only after the model searches for them. |
 
 Version 8 runs only with the default Pi, through `millforge run`, with the
@@ -326,6 +326,36 @@ Runs write capture, trace and result v9. The capture lists the extensions and th
 deferred tools with the digests of their schemas and descriptions. Each
 `provider_payload` record has the declared tool names and their size, and
 `tools_exposed` names what a search added. `inspect` checks that these agree.
+
+### Tool observer
+
+```json
+"capabilities": {"extensions": ["millforge-tool-observer/v1"], "packages": []},
+"tool_observer": {"repeated_failures": 3}
+```
+
+The observer looks at each finished tool call, including invalid and blocked ones.
+It counts failures in a row of the same tool with the same first 4,096 characters
+of output, and flags a call when the count reaches `repeated_failures` (2 to 16).
+It is advice for you, not for the model: it cannot change a tool result, stop the
+run or cause another model request.
+
+The trace has one `tool_observation` after each call. `inspect` repeats the count
+from the saved calls, refuses a record that differs, and lists the flagged calls
+under `advisories`. If the observer fails or takes longer than 250 ms, the
+observation has the status `failed` with `ERROR` or `TIMEOUT`, the count starts
+again and the run continues. A call that was stopped is recorded as `CANCELLED`.
+
+### Adding another extension
+
+There is no general plugin interface. Each extension is reviewed and added to the
+table in `src/contracts-v9.ts` with a fixed factory, fixed options and the exact
+tools and handlers it may register:
+
+- **Tool search** uses Pi's factory and one new kind of evidence, the exposed tools.
+- **The tool observer** is Millforge's own factory with one handler and no tools.
+- **Codemode** uses Pi's factory in profile v3. Its nested calls need their own
+  budgets and records, so it is not one more row in this table.
 
 ## Profile v3: optional codemode
 
