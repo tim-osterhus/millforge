@@ -221,11 +221,7 @@ def decide(cli, optimizer, root):
 
 
 def stop(cli, optimizer, root):
-    """End a running campaign from the menu, by leaving, and by losing the terminal.
-
-    The optimizer gives a worker 1.25 s to end. On a slow host it then records `uncertain`, not `cancelled`.
-    Either is right, if the terminal says the same as the record and no process is left.
-    """
+    """End a running campaign from the menu, by leaving, and by losing the terminal."""
     test = Journey(cli, optimizer, root, "menu", "quit", "hangup")
     test.with_optimizer_on_path()
 
@@ -240,9 +236,7 @@ def stop(cli, optimizer, root):
         assert not processes(directory), "a process of the campaign is left"
         result = subprocess.run([test.cli, "optimize", "inspect", "--campaign", directory], env=test.env, capture_output=True, timeout=120)
         assert result.returncode == 0, result.stderr.decode()
-        status = json.loads(result.stdout)["status"]
-        assert test.state(name)["runs"] == 1 and status in ("cancelled", "uncertain"), result.stdout
-        return status
+        assert test.state(name)["runs"] == 1 and json.loads(result.stdout)["status"] == "cancelled", result.stdout
 
     profile = test.campaigns["menu"]["profile"]
     try:
@@ -262,23 +256,21 @@ def stop(cli, optimizer, root):
             terminal.choose("Campaign menu (running)", "It is running.")
             terminal.choose("Cancel the campaign", "A cancelled campaign cannot be started again.")
             terminal.choose("Cancel the campaign", "Campaign menu ended: ")
-            terminal.see("Open them with /millforge harness2.")
-            status, view = stopped("menu"), terminal.text()[terminal.mark:]
-            assert f"Campaign menu ended: {status}." in view and ("Their end was not confirmed." in view) == (status == "uncertain"), view
+            terminal.see("Campaign menu ended: cancelled.", 5)
+            stopped("menu")
             terminal.command("/millforge harness2 " + test.campaigns["menu"]["dir"], "It cannot be started again.")
             assert "Start it" not in terminal.text()[terminal.mark:]
             terminal.escape()
-            done(f"ended from the menu: {status}")
+            done("cancelled from the menu")
 
             hold(terminal, "quit")
             terminal.mark = len(terminal.text())
             terminal.leave()
             terminal.see("This waits for its processes to end.")
-            code = terminal.proc.wait(timeout=60)
-            view = terminal.exit(code)[terminal.mark:]
-            status = stopped("quit")
-            assert (code, "Stopped." in view, "Their end was not confirmed." in view) == ((0, True, False) if status == "cancelled" else (3, False, True)), (code, status, view)
-            done(f"leaving ended the running campaign: {status}")
+            terminal.see("Stopped.")
+            terminal.exit(0)
+            stopped("quit")
+            done("leaving ended the running campaign")
         finally:
             terminal.close()
 
@@ -288,11 +280,11 @@ def stop(cli, optimizer, root):
             os.close(terminal.master)
             terminal.master = os.open(os.devnull, os.O_RDONLY)
             assert terminal.proc.wait(timeout=60) == 129
-            status = stopped("hangup")
+            stopped("hangup")
         finally:
             terminal.close()
         assert not list(test.temp.iterdir()), "a temporary session directory is left"
-        done(f"losing the terminal ended the running campaign: {status}")
+        done("losing the terminal ended the running campaign")
     finally:
         test.close()
 

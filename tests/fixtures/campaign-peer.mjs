@@ -31,8 +31,9 @@ async function create(id, hold) {
     const value = await body(request), tools = value.tools ?? [], asked = JSON.stringify(value.messages.at(-1));
     const session = asked.includes('session question');
     if (session) entry.session++;
-    else if (hold) { entry.held++; response.writeHead(200, {'content-type': 'text/event-stream'}); response.write(': held\n\n'); return; }
+    // The broker counts every request, also one that is held. The optimizer compares its count with the run's own.
     else assert.equal(await entry.active.broker.infer(entry.active.request, tools.length ? 'target' : 'proposal', entry.active.campaign), true);
+    if (hold && !session) { entry.held++; response.writeHead(200, {'content-type': 'text/event-stream'}); response.write(': held\n\n'); return; }
     const system = JSON.stringify(value.messages[0]);
     if (!session) entry.seen.set(entry.active.work, system);
     const delta = session ? {role: 'assistant', content: 'SESSION_ANSWER'} : !tools.length ? {role: 'assistant', content: JSON.stringify({instruction_text: guidance[entry.active.work], tools: ['read'], assets: [], rationale: 'Observed contrast.'})} :
