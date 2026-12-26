@@ -1,8 +1,9 @@
 /** Selected public Pi AI bindings. No provider discovery, private resolver or persisted raw payload. */
 import type {Api,AssistantMessage,AssistantMessageEventStream,Context,Model,Provider,SimpleStreamOptions,StreamFunction,TranscriptContext} from '@earendil-works/pi-ai';
-import {type Capture,type Json,type Limits,type Obj,type Profile,type ProfileV1,type ProfileV2,type ProfileV3,type ProfileV4,type ProfileV5,type ProfileV7,type ThinkingLevel,type Usage,type UsageV3,currentRuntimeGuards,MillforgeError,bytes,canonical,exact,integer,limitKeys,object,parseJson,refuse,sourcePin,validateLimits,validateProfile} from './contracts.js';
+import {type Capture,type Json,type Limits,type Obj,type Profile,type ProfileV1,type ProfileV2,type ProfileV3,type ProfileV4,type ProfileV5,type ProfileV7,type ProfileV8,type ThinkingLevel,type Usage,type UsageV3,currentRuntimeGuards,MillforgeError,bytes,canonical,exact,integer,limitKeys,object,parseJson,refuse,sourcePin,validateLimits,validateProfile} from './contracts.js';
 import type {PythonActionObserver} from './python-r1-host.js';
 import {requestQuery,type ProfileV6} from './contracts-v7.js';
+import {requestTools} from './contracts-v9.js';
 import {QueryLedger,digest,joinAttempt,type QueryAttempt,type QueryReservation,type ChildObservation,type ChildProblem,type QueryStop} from './python-query-runtime.js';
 import {type OAuthLease,oauthBase,oauthOnly,resolveOAuthLease} from './auth.js';
 import {createHash} from 'node:crypto';
@@ -12,13 +13,15 @@ import {dirname,join} from 'node:path';
 
 export interface BindingOptions {
   /** A portable profile arrives in its ordinary v2 form. */
-  profile:Exclude<Profile,ProfileV7>;limits:Limits;signal:AbortSignal;deadline:number;
+  profile:Exclude<Profile,ProfileV7|ProfileV8>;limits:Limits;signal:AbortSignal;deadline:number;
   onTrace:(kind:string,payload:Obj)=>void;onPartial?:(text:string)=>void;
   credential?:string;fetch?:typeof globalThis.fetch;authHome?:string;profileDigest?:string;getCredential?:()=>Promise<string|undefined>;
   queryRootAllowed?:()=>boolean;
   /** Source commit of the admitted Pi packages. */
   sourceCommit?:string;
   pythonObserver?:Pick<PythonActionObserver,'begin'|'observe'|'complete'>;
+  /** Checks the tools of every outgoing request before dispatch. Selected extensions need it. */
+  onTools?:(names:string[])=>void;
 }
 export interface BindingCompletion {message:AssistantMessage;text:string;usage:Usage|null}
 interface ChildDispatch {
@@ -68,7 +71,7 @@ export function codemodeDeclaration(value:unknown,api:string):Obj{
 
 export async function createBinding(options:BindingOptions):Promise<Binding>{
   const selected=validateProfile(structuredClone(options.profile));
-  if(selected.schema==='millforge-profile/v7')return refuse('portable profiles bind through their ordinary form');
+  if(selected.schema==='millforge-profile/v7'||selected.schema==='millforge-profile/v8')return refuse('portable profiles bind through their ordinary form');
   if(selected.schema!=='millforge-profile/v1')return createSuccessorBinding({...options,profile:selected});
   return createLegacyBinding({...options,profile:selected});
 }
@@ -228,6 +231,9 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
   }else{
     model={...overrides,id:profile.model.id,api:profile.model.api,provider:profile.model.provider,baseUrl:profile.model.base_url,compat:structuredClone(profile.model.compat),cost:overrides.cost??{input:0,output:0,cacheRead:0,cacheWrite:0}} as unknown as Model<Api>;
   }
+  // These routes would define later tools inside messages, where the declaration check cannot see them.
+  const changes=profile.model.api==='anthropic-messages'?'supportsMidConvoToolChanges':'supportsMidConvoToolAdditions';
+  if(options.onTools&&(model.compat as unknown as Obj|undefined)?.[changes]===true)refuse(`Selected extensions need model.compat.${changes} set to false.`,'UNSUPPORTED_CAPABILITY');
   if(overrides.cost===null)model.cost={input:0,output:0,cacheRead:0,cacheWrite:0};
   if(profile.model.context_tokens>model.contextWindow||profile.model.max_output_tokens!==null&&profile.model.max_output_tokens>model.maxTokens)refuse('authored token budget exceeds selected capacity','UNSUPPORTED_CAPABILITY');
   const supported=api.getSupportedThinkingLevels(model);
@@ -420,7 +426,7 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
   function start(m:Model<Api>,context:TranscriptContext,caller?:SimpleStreamOptions):AssistantMessageEventStream{
     const output=api.createAssistantMessageEventStream();
     void(async()=>{
-      let attempt=0,emitted=false,ended=false,payload:Obj|undefined,declaration:Obj|undefined,attemptHttp=0,responseBytes=0,text='',terminal:Parameters<typeof output.push>[0]|undefined;
+      let attempt=0,emitted=false,ended=false,payload:Obj|undefined,declaration:Obj|undefined,declared:{names:string[];size:number}|undefined,attemptHttp=0,responseBytes=0,text='',terminal:Parameters<typeof output.push>[0]|undefined;
       let r2Attempt:QueryAttempt|undefined,r2Joined=true,r2FinalTool=false,r2RawTool=false,r2RawValid=true,nativeFinishes=0,r2Stop='error';
       let finalToolFault:MillforgeError|undefined;
       const observed:UsageV3={input_tokens:null,output_tokens:null,cache_read_tokens:null,cache_write_tokens:null,reasoning_tokens:null};
@@ -475,6 +481,7 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
           const body=init?.body;if(typeof body!=='string'||bytes(body)>currentRuntimeGuards.encoded_request_bytes)return fail('CONTEXT_LIMIT','encoded request ceiling exceeded');
           const outgoing=parseJson(body);if(canonical(controls(outgoing))!==canonical(payload))fail('INCOMPATIBLE_ROUTE','serialized controls changed');
           if(profile.schema==='millforge-profile/v3'&&canonical(codemodeDeclaration(outgoing,profile.model.api))!==canonical(declaration!))fail('INCOMPATIBLE_ROUTE','serialized codemode declaration changed');
+          if(declared&&canonical(requestTools(object(outgoing)) as unknown as Obj)!==canonical(declared as unknown as Obj))fail('INCOMPATIBLE_ROUTE','serialized tool declarations changed');
           const headers=new Headers(init?.headers);
           if(lease){if(headers.get('authorization')!=='Bearer '+lease.credential.access||lease.credential.access.startsWith('sk-')||headers.has('x-api-key'))fail('AUTH_UNAVAILABLE','OAuth lease/class changed');}
           else if(profile.model.auth.kind==='none'&&(headers.has('authorization')||headers.has('x-api-key')))fail('AUTH_UNAVAILABLE','keyless request gained credentials');
@@ -489,7 +496,7 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
           const reader=response.body.getReader();return new Response(new ReadableStream<Uint8Array>({async pull(controller){try{const next=await reader.read();if(next.done){controller.close();return;}responseBytes+=next.value.byteLength;if(responseBytes>currentRuntimeGuards.encoded_response_bytes){await reader.cancel();fail('OUTPUT_LIMIT','encoded response ceiling exceeded');}controller.enqueue(next.value);}catch(error){controller.error(error);}},async cancel(){await reader.cancel();}}),{status:response.status,statusText:response.statusText,headers:response.headers});
         };
         const nativeOptions:SimpleStreamOptions={signal,timeoutMs:Math.max(1,Math.floor(remaining)),apiKey:credential??'millforge-no-auth',...(profile.model.auth.kind==='none'?{headers:{authorization:null,'x-api-key':null}}:lease?.auth.auth.headers?{headers:lease.auth.auth.headers}:{}),env:{},fetch:countedFetch,maxRetries:0,maxRetryDelayMs:1,...(profile.sampling.temperature===null?{}:{temperature:profile.sampling.temperature}),...(profile.sampling.top_p===null?{}:{samplingParams:{top_p:profile.sampling.top_p}}),...(profile.model.max_output_tokens===null?{}:{maxTokens:profile.model.max_output_tokens}),...(thinking==='off'?{}:{reasoning:thinking}),...(profile.cache?{cacheRetention:cache}:{}),...(caller?.sessionId?{sessionId:caller.sessionId}:{}),
-          onPayload(value,actual){check();identity(actual);if(payload)fail('LIMIT_EXHAUSTED','duplicate payload refused');payload=controls(value);if(profile.schema==='millforge-profile/v3'){try{declaration=codemodeDeclaration(value,profile.model.api);}catch{fail('INCOMPATIBLE_ROUTE','unsupported or missing codemode declaration');}}options.onTrace('provider_payload',{attempt,source:'pi_onPayload',api:model.api,provider_id:model.provider,model_id:model.id,base_url:model.baseUrl,controls:payload,...(declaration?{codemode_declaration:declaration}:{})});return undefined;},
+          onPayload(value,actual){check();identity(actual);if(payload)fail('LIMIT_EXHAUSTED','duplicate payload refused');payload=controls(value);if(profile.schema==='millforge-profile/v3'){try{declaration=codemodeDeclaration(value,profile.model.api);}catch{fail('INCOMPATIBLE_ROUTE','unsupported or missing codemode declaration');}}if(options.onTools){declared=requestTools(object(value));try{options.onTools(declared.names);}catch{fail('INCOMPATIBLE_ROUTE','a request declares tools that the profile has not exposed');}}options.onTrace('provider_payload',{attempt,source:'pi_onPayload',api:model.api,provider_id:model.provider,model_id:model.id,base_url:model.baseUrl,controls:payload,...(declaration?{codemode_declaration:declaration}:{}),...(declared?{declared_tools:declared.names,declared_bytes:declared.size}:{})});return undefined;},
           onProviderStreamEvent(value,actual){identity(actual);if(!query?.isFinalRoot)pythonObserver?.observe(value);const raw=record(value);
             if(!raw){if(r2Attempt)r2RawValid=false;return;}
             if(profile.model.api==='openai-responses'){

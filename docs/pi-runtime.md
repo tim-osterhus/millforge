@@ -266,6 +266,67 @@ Runs write capture, trace and result v8. The capture's `runtime` field records t
 Pi packages and digests measured at launch, and any approval that was used.
 `inspect` reads these records without Pi.
 
+## Profile v8: selected Pi extensions
+
+Profile v8 is a profile v7 agent that also selects reviewed Pi extensions. It names
+each one in `capabilities.extensions`, adds that extension's own field, and lists
+its capability in `runtime.requires`. Millforge refuses unknown names, missing or
+extra fields, packages and combinations that it has not reviewed.
+
+An extension is code with the same access as Millforge itself. Selecting it is a
+decision to trust it, not a sandbox. Millforge loads only the factories below from
+the installed Pi, checks what each one registered, and never searches your home
+directory or project for others.
+
+| Extension | Field | Capability | What it adds |
+| --- | --- | --- | --- |
+| `pi-tool-search/v1` | `tool_search` | `tool-search` | Declares some tools only after the model searches for them. |
+
+Version 8 runs only with the default Pi, through `millforge run`, with the
+`openai-completions` or `anthropic-messages` API. Trials, other Pi versions, the
+terminal UI and the optimizer refuse it. Codemode stays in profile v3. A Codemode
+script can call a deferred tool before any search, so the two cannot be combined.
+
+### Tool search
+
+```json
+{
+  "schema": "millforge-profile/v8",
+  "runtime": {"binding_version": 3, "requires": ["agent", "openai-completions", "tool-search"]},
+  "tools": ["read"],
+  "capabilities": {"extensions": ["pi-tool-search/v1"], "packages": []},
+  "tool_search": {"deferred": ["grep", "write"]}
+}
+```
+
+This shows only the fields that differ from profile v7. `tools` are declared from the
+first request. `deferred` names further native tools, which must not also be in
+`tools`. The model sees neither their names nor their schemas until it calls
+`tool_search`. The search ranks deferred tools by how well their name, description
+and schema match the words of the query, and can load several. The next request
+declares them, and they stay declared until the run ends. Every run starts again
+without them.
+
+- A search counts as a tool call.
+- A call to a deferred tool that has not been declared fails and has no effect. The
+  model can search and try again.
+- A call to a tool outside the profile ends the run with `TOOL_ERROR`.
+- A model whose `compat` declares new tools inside messages is refused with
+  `UNSUPPORTED_CAPABILITY`, because Millforge cannot check those requests.
+- If a request declares anything other than the exposed tools, it is not sent and
+  the run ends with `INCOMPATIBLE_ROUTE`.
+
+Deferring saves space in the early requests and costs one more request when a tool
+is needed. In the scripted lookup task, six tools took 4,354 bytes in the first
+request and 1,333 bytes with five of them deferred. The whole task took one more
+request, and both runs sent about the same number of bytes. Defer tools that most
+runs do not need.
+
+Runs write capture, trace and result v9. The capture lists the extensions and the
+deferred tools with the digests of their schemas and descriptions. Each
+`provider_payload` record has the declared tool names and their size, and
+`tools_exposed` names what a search added. `inspect` checks that these agree.
+
 ## Profile v3: optional codemode
 
 To select codemode, retain all required v2 manifest fields and use this capability-specific portion:

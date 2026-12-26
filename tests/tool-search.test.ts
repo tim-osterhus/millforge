@@ -1,0 +1,164 @@
+import {spawnSync} from 'node:child_process';
+import {existsSync} from 'node:fs';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import {afterEach, describe, expect, it} from 'vitest';
+import {type Obj, type Trace, validateCapture, validateProfile, validateRequest} from '../src/contracts.js';
+import {type ProfileV8, portableProfile, reconcileExposure} from '../src/contracts-v9.js';
+import {hasChecks} from '../src/contracts-v8.js';
+import {writeTrace} from '../src/artifacts.js';
+import {type Api, type Body, type Script, cli, events, featureProfile, invoke, lastText, peer, temporary, toolNames} from './support/features.js';
+// @ts-expect-error The fixture is plain JavaScript, so that Node can also run it as a server.
+import {table, task} from './fixtures/lookup/lookup.mjs';
+
+const roots: string[] = [];
+afterEach(async () => { for (const root of roots.splice(0)) await fs.rm(root, {recursive: true, force: true}); });
+const search = {query: 'regex pattern'};
+const parts = Object.entries(table as Record<string, Obj>).map(([part, value]) => `${part} bin=${String(value.bin)} torque=${String(value.torque_nm)}`).join('\n') + '\n';
+const deferring = (origin: string, deferred: string[], change: Obj = {}, api: Api = 'openai-completions') =>
+  featureProfile(origin, {tool_search: {deferred}, ...change}, ['pi-tool-search/v1'], ['tool-search'], api);
+/** Answers from the last tool result, like a model that needs the lookup. */
+const answer = (body: Body) => {
+  const found = /valve-17 bin=(\w+) torque=(\d+)/.exec(lastText(body));
+  return {text: found ? `${found[1]}, ${found[2]} Nm` : 'unknown'};
+};
+async function run(script: Script, deferred: string[], change: Obj = {}, api: Api = 'openai-completions') {
+  const scripted = await peer(api, script);
+  try {
+    const profile = deferring(scripted.origin, deferred, change, api);
+    return {...await invoke({profile, files: {'parts.txt': parts}, task: task.question, root: await temporary(roots)}), bodies: scripted.bodies, profile: profile as unknown as ProfileV8};
+  } finally { await scripted.close(); }
+}
+
+describe('tool search in finite runs', () => {
+  it.each(['openai-completions', 'anthropic-messages'] as const)('declares a deferred tool only after a search, then runs it: %s', async api => {
+    const seen = await run([{tools: [['tool_search', search]]}, {tools: [['grep', {pattern: 'valve-17', path: 'parts.txt'}]]}, answer], ['grep', 'write'], {}, api);
+    expect(seen.code, seen.stderr).toBe(0);
+    expect(seen.result!.output).toBe(task.answer);
+    expect(seen.bodies.map(body => toolNames(body).sort())).toEqual([['read', 'tool_search'], ['grep', 'read', 'tool_search'], ['grep', 'read', 'tool_search']]);
+    // Neither the schema nor the name of an undeclared tool reaches the model before the search.
+    expect(JSON.stringify(seen.bodies[0])).not.toMatch(/grep|regex/i);
+    expect(JSON.stringify(seen.bodies)).not.toContain('"write"');
+    expect(events(seen, 'tools_exposed')).toEqual([{call_id: 'call-0-0', names: ['grep'], system_prompt_sha256: expect.stringMatching(/^[a-f0-9]{64}$/)}]);
+    const sizes = events(seen, 'provider_payload').map(item => item.declared_bytes);
+    expect(sizes).toEqual(seen.bodies.map(body => Buffer.byteLength(JSON.stringify(body.tools))));
+    expect(seen.result!.counts.tool_calls).toBe(2);
+    expect(seen.capture).toMatchObject({schema: 'millforge-capture/v9', extensions: [{id: 'pi-tool-search/v1', factory: 'createToolSearchExtension', tools: ['tool_search'], handlers: []}],
+      tool_names: ['read', 'tool_search'], external_tools: [{name: 'rg'}]});
+    expect((seen.capture.deferred_tools as Obj[]).map(tool => tool.name)).toEqual(['grep', 'write']);
+  }, 30000);
+
+  it('refuses a deferred tool before its declaration, even beside the search, and lets the model recover', async () => {
+    const write = ['write', {path: 'early.txt', content: 'effect'}] as [string, Obj];
+    const seen = await run([{tools: [write]}, {tools: [['tool_search', {query: 'overwrite'}], write]}, {tools: [write]}, {text: 'done'}], ['write']);
+    expect(seen.code, seen.stderr).toBe(0);
+    expect(events(seen, 'tool_end').map(item => item.status)).toEqual(['failed', 'completed', 'failed', 'completed']);
+    expect(lastText(seen.bodies[1]!)).toContain('Tool write not found');
+    expect(await fs.readFile(path.join(seen.workspace, 'early.txt'), 'utf8')).toBe('effect');
+  }, 30000);
+
+  it.each(['write', 'codemode', 'lookup_part'])('ends the run when the model calls %s, which the profile does not select', async name => {
+    const seen = await run([{tools: [[name, {path: 'never.txt', content: 'x'}]]}, {text: 'done'}], ['grep']);
+    expect(seen.result).toMatchObject({status: 'failed', diagnostic: {code: 'TOOL_ERROR'}, counts: {model_requests: 1, tool_calls: 0}, closure: {tools: 'closed'}});
+    expect(await fs.readdir(seen.workspace)).toEqual(['parts.txt']);
+  }, 30000);
+
+  it('finds nothing for an excluded tool, and starts each session without exposed tools', async () => {
+    const query = ['tool_search', {query: 'overwrite'}] as [string, Obj];
+    for (let session = 0; session < 2; session++) {
+      const seen = await run([{tools: [query]}, {tools: [['tool_search', search]]}, {text: 'done'}], ['grep']);
+      expect(seen.code, seen.stderr).toBe(0);
+      expect(lastText(seen.bodies[1]!)).toContain('No matching tools found');
+      expect(seen.bodies.map(body => toolNames(body).length)).toEqual([2, 2, 3]);
+    }
+  }, 30000);
+
+  it('counts a search against the tool call limit', async () => {
+    const seen = await run([{tools: [['tool_search', search]]}, {tools: [['grep', {pattern: 'valve-17'}]]}, answer], ['grep'], {limits: {tool_calls: 1}});
+    expect(seen.result).toMatchObject({status: 'failed', diagnostic: {code: 'LIMIT_EXHAUSTED'}, counts: {tool_calls: 1}});
+  }, 30000);
+
+  it('completes the same task as a profile that declares every tool, with a smaller first request and one more turn', async () => {
+    const all = ['bash', 'edit', 'write', 'grep', 'ls'], grep = {tools: [['grep', {pattern: 'valve-17', path: 'parts.txt'}]]} as {tools: [string, Obj][]};
+    const eager = await peer('openai-completions', [grep, answer]);
+    try {
+      const direct = await invoke({profile: featureProfile(eager.origin, {tools: ['read', ...all]}), files: {'parts.txt': parts}, task: task.question, root: await temporary(roots)});
+      const deferred = await run([{tools: [['tool_search', search]]}, grep, answer], all);
+      const sizes = (bodies: Body[]) => bodies.map(body => Buffer.byteLength(JSON.stringify(body.tools))), measured = {direct: sizes(eager.bodies), deferred: sizes(deferred.bodies)};
+      expect([direct.code, deferred.code], direct.stderr + deferred.stderr).toEqual([0, 0]);
+      expect([direct.result!.output, deferred.result!.output]).toEqual([task.answer, task.answer]);
+      expect(measured.deferred).toHaveLength(measured.direct.length + 1);
+      expect(measured.deferred[0]).toBeLessThan(measured.direct[0]! / 2);
+      if (process.env.MILLFORGE_MEASURE) console.log('MEASURED', JSON.stringify({tools: measured, body: {direct: eager.bodies.map(body => Buffer.byteLength(JSON.stringify(body))), deferred: deferred.bodies.map(body => Buffer.byteLength(JSON.stringify(body)))}}));
+    } finally { await eager.close(); }
+  }, 30000);
+
+  it('refuses a trial and the terminal UI, before any request', async () => {
+    const scripted = await peer('openai-completions', [{text: 'done'}]);
+    try {
+      const root = await temporary(roots), profile = deferring(scripted.origin, ['grep']);
+      const trial = await invoke({profile, root, env: {MILLFORGE_RUNTIME_TRIAL: scripted.origin}});
+      expect(trial.code).toBe(2);
+      expect(trial.stderr).toContain('A runtime trial cannot use tool-search.');
+      const words = [process.execPath, cli, 'tui', '--profile', path.join(root, 'run/profile')];
+      const terminal = process.platform === 'darwin' ? ['-q', '/dev/null', ...words] : ['-qec', words.map(word => `'${word}'`).join(' '), '/dev/null'];
+      if (existsSync('/usr/bin/script')) expect(spawnSync('/bin/sh', ['-c', 'exec /usr/bin/script "$@" </dev/null', 'sh', ...terminal], {encoding: 'utf8', timeout: 20000, env: {PATH: process.env.PATH, HOME: root}}).stdout)
+        .toContain('TUI requires an ordinary v1, v2 or v7 agent profile');
+      expect(scripted.bodies).toEqual([]);
+    } finally { await scripted.close(); }
+  }, 30000);
+
+  it('refuses a route that declares later tools inside messages, before any request', async () => {
+    for (const [api, flag] of [['openai-completions', 'supportsMidConvoToolAdditions'], ['anthropic-messages', 'supportsMidConvoToolChanges']] as const) {
+      const seen = await run([{text: 'done'}], ['grep'], {model: {compat: {[flag]: true}}}, api);
+      expect(seen.code).toBe(2);
+      expect(JSON.parse(seen.stderr.trim().split("\n").at(-1)!)).toMatchObject({code: 'UNSUPPORTED_CAPABILITY', message: expect.stringContaining(flag)});
+      expect(seen.bodies).toEqual([]);
+    }
+  }, 30000);
+});
+
+describe('profile v8 and records v9', () => {
+  const profile = (change: Obj = {}) => ({...deferring('http://127.0.0.1:1', ['grep', 'find']), ...change});
+  it('accepts an exact selection and derives its requirements', () => {
+    expect(validateProfile(profile())).toMatchObject({schema: 'millforge-profile/v8'});
+    expect(portableProfile(profile() as unknown as ProfileV8)).toMatchObject({schema: 'millforge-profile/v7', tools: ['read', 'grep', 'find'], runtime: {requires: ['agent', 'openai-completions']}});
+    // Another Pi version cannot run an extension until it has offline checks for it.
+    expect(hasChecks('tool-search')).toBe(false);
+  });
+  it.each([
+    ['no extension', {capabilities: {extensions: [], packages: []}}], ['an unknown extension', {capabilities: {extensions: ['pi-tool-search/v2'], packages: []}}],
+    ['a package', {capabilities: {extensions: ['pi-tool-search/v1'], packages: ['x']}}], ['no tool block', {tool_search: undefined}],
+    ['an empty group', {tool_search: {deferred: []}}], ['a direct tool in the group', {tool_search: {deferred: ['read']}}],
+    ['a tool Pi does not have', {tool_search: {deferred: ['lookup']}}], ['a repeated tool', {tool_search: {deferred: ['grep', 'grep']}}],
+    ['an unknown option', {tool_search: {deferred: ['grep'], limit: 1}}], ['understated requirements', {runtime: {binding_version: 3, requires: ['agent', 'openai-completions']}}],
+    ['generate mode', {mode: 'generate', tools: []}], ['an unknown field', {extra: 1}],
+  ])('refuses %s', (_name, change) => {
+    const value = Object.fromEntries(Object.entries(profile(change as Obj)).filter(([, item]) => item !== undefined));
+    expect(() => validateProfile(value)).toThrow();
+  });
+  it('keeps extension fields out of older profiles', () => {
+    expect(() => validateProfile({...profile(), schema: 'millforge-profile/v7'})).toThrow();
+  });
+  it('rejects altered records', async () => {
+    const seen = await run([{tools: [['tool_search', search]]}, {tools: [['grep', {pattern: 'valve-17', path: 'parts.txt'}]]}, answer], ['grep', 'write']);
+    const at = (kind: string, nth = 0) => seen.trace.findIndex(item => item.kind === kind && nth-- === 0);
+    const altered = (change: (trace: Trace[]) => void) => { const trace = structuredClone(seen.trace); change(trace); return trace; };
+    expect(() => reconcileExposure(seen.trace, seen.profile)).not.toThrow();
+    for (const change of [
+      (trace: Trace[]) => { (trace[at('provider_payload')]!.payload.declared_tools as string[]).push('grep'); },
+      (trace: Trace[]) => { (trace[at('provider_payload', 1)]!.payload.declared_tools as string[]).pop(); },
+      (trace: Trace[]) => { trace.splice(at('tools_exposed'), 1); },
+      (trace: Trace[]) => { trace[at('tools_exposed')]!.payload.names = ['write']; },
+      (trace: Trace[]) => { trace[at('tool_end')]!.payload.status = 'failed'; },
+      (trace: Trace[]) => { trace[at('tool_start', 1)]!.payload.name = 'write'; },
+    ]) expect(() => reconcileExposure(altered(change), seen.profile)).toThrow();
+    // A name outside the profile fails on its own record.
+    const outside = altered(trace => { trace[at('tools_exposed')]!.payload.names = ['bash']; });
+    await expect(writeTrace(seen.out, outside)).rejects.toMatchObject({message: 'a search exposed a tool outside the profile'});
+    const request = validateRequest(JSON.parse(await fs.readFile(path.join(seen.out, 'request.json'), 'utf8')));
+    for (const change of [{extensions: []}, {deferred_tools: []}, {tool_names: ['read']}, {schema: 'millforge-capture/v8'}]) {
+      expect(() => validateCapture({...seen.capture, ...change}, seen.profile, request, request.profile_digest)).toThrow();
+    }
+  }, 30000);
+});

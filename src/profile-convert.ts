@@ -1,6 +1,6 @@
 /** Explicit portable clones. The source is never changed and Pi is never loaded. */
 import * as path from 'node:path';
-import {type Json, type Obj, type Profile, type ProfileV7, canonical, id, refuse, validateProfile} from './contracts.js';
+import {type Json, type Obj, type Profile, type ProfileV7, type ProfileV8, canonical, id, refuse, validateProfile} from './contracts.js';
 import {exactVersion, ordinaryProfile, requiredCapabilities} from './contracts-v8.js';
 import {type LoadedProfile, authored, copyLoaded, diffProfiles, loadProfile, safeActiveTree} from './profile.js';
 import {readCatalogBinding} from './runtime-admission.js';
@@ -13,7 +13,7 @@ async function snapshot(model: ProfileV7['model']): Promise<ProfileV7['model']> 
   return {...model, metadata: {...model.metadata, snapshot: bound}};
 }
 
-async function publish(source: LoadedProfile, dest: string, profile: ProfileV7): Promise<PortableClone> {
+async function publish(source: LoadedProfile, dest: string, profile: ProfileV7 | ProfileV8): Promise<PortableClone> {
   validateProfile(profile);
   await safeActiveTree(source.dir);
   await copyLoaded(source, path.resolve(dest), authored(profile));
@@ -39,7 +39,7 @@ export async function convertProfile(source: string, dest: string, newId: string
 export async function recatalogProfile(source: string, dest: string, newId: string): Promise<PortableClone> {
   const loaded = await loadProfile(source), original = loaded.profile;
   id(newId);
-  if (original.schema !== 'millforge-profile/v7' || original.model.metadata.source !== 'pinned-catalog') {
+  if (original.schema !== 'millforge-profile/v7' && original.schema !== 'millforge-profile/v8' || original.model.metadata.source !== 'pinned-catalog') {
     refuse('Only a portable profile with a pinned catalog has a snapshot to replace.', 'UNSUPPORTED_CAPABILITY');
   }
   return publish(loaded, dest, {...original, profile_id: newId, revision: 1, model: await snapshot(original.model)});

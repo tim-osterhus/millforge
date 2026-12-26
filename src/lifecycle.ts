@@ -9,6 +9,7 @@ import {artifactManifest,publishResult,requiredArtifacts} from './artifacts.js';
 import {authHome,ownedEnvironment} from './auth.js';
 import {queryBridgeProtocol} from './contracts-v7.js';
 import {contextBridgeProtocol} from './contracts-v6.js';
+import {portableProfile} from './contracts-v9.js';
 import {loadPythonAdmission} from './python-r1-host.js';
 import {admitRuntime,runtimeNeed,type RuntimeAdmission} from './runtime-admission.js';
 import {groupExists,signalGroup} from './process-group.js';
@@ -53,7 +54,7 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   const pythonAdmission=pythonProtocol
     ? await loadPythonAdmission(options.env.MILLFORGE_PYTHON_R1_MANIFEST,pythonProtocol)
     : undefined;
-  const tools:ExternalTool[]=[];for(const name of [...new Set(loaded.profile.tools.filter(n=>n==='find'||n==='grep').map(n=>n==='find'?'fd':'rg'))].sort())tools.push(await executableIdentity(name,options.env.PATH??''));
+  const tools:ExternalTool[]=[];const native=loaded.profile.schema==='millforge-profile/v8'?portableProfile(loaded.profile).tools:loaded.profile.tools;for(const name of [...new Set(native.filter(n=>n==='find'||n==='grep').map(n=>n==='find'?'fd':'rg'))].sort())tools.push(await executableIdentity(name,options.env.PATH??''));
   const credentialName=loaded.profile.schema==='millforge-profile/v1'?loaded.profile.model.credential_env:loaded.profile.model.auth.kind==='env'?loaded.profile.model.auth.name:null,credential=loaded.profile.schema==='millforge-profile/v1'&&credentialName!==null?options.env[credentialName]:undefined;if(loaded.profile.schema==='millforge-profile/v1'&&credentialName!==null&&!credential)refuse('selected credential is unavailable','AUTH_UNAVAILABLE');
   const selectedAuthHome=loaded.profile.schema!=='millforge-profile/v1'&&loaded.profile.model.auth.kind==='oauth'?authHome(options.authHome,options.env):undefined;
   // Worker loads the original once more and must match the admitted request digest before creating effects.

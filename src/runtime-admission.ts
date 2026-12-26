@@ -154,7 +154,7 @@ export async function readCatalogBinding(provider: string, api: string, id: stri
 
 /** Describe what a profile needs from the SDK. */
 export function runtimeNeed(profile: Profile): RuntimeNeed {
-  if (profile.schema === 'millforge-profile/v7') {
+  if (profile.schema === 'millforge-profile/v7' || profile.schema === 'millforge-profile/v8') {
     const {model} = profile, expected = model.metadata.snapshot;
     return {capabilities: profile.runtime.requires, pi_version: profile.runtime.pi_version ?? null, portable: true,
       credential_env: model.auth.kind === 'env' ? model.auth.name : null,

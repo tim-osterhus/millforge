@@ -3,15 +3,17 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import {spawn,type ChildProcess} from 'node:child_process';
 import {pathToFileURL} from 'node:url';
-import type {AgentSession,ResourceLoader,BashOperations,ToolDefinition} from '@earendil-works/pi-coding-agent';
+import type {AgentSession,ResourceLoader,BashOperations,ExtensionFactory,ToolDefinition} from '@earendil-works/pi-coding-agent';
 import type {AssistantMessage,Credential,CredentialStore} from '@earendil-works/pi-ai';
-import {type Closure,type Json,type Obj,type Result,type RecordCode,currentRuntimeGuards,MillforgeError,bytes,canonical,object,parseJson,refuse,tightenLimits,validateTerminal} from './contracts.js';
+import {type Closure,type Json,type Obj,type Profile,type ProfileV7,type ProfileV8,type Result,type RecordCode,currentRuntimeGuards,MillforgeError,bytes,canonical,object,parseJson,refuse,tightenLimits,validateTerminal} from './contracts.js';
 import {finishCapture,prepareCapture,publishPreparedInputs,TraceWriter} from './artifacts.js';
 import {hash,loadProfile,publicError,regularFile} from './profile.js';
 import {type WorkerInput,type WorkerReply,verifyExecutables} from './lifecycle.js';
 import {createBinding} from './bindings.js';
 import {millforgeVersion} from './versions.js';
 import {recheckRuntime,trialFetch} from './runtime-admission.js';
+import {type ExtensionId,deferredTools,initialTools,portableProfile,selects} from './contracts-v9.js';
+import {ToolExposure,deferredDefinitions,extensionCapture,loadExtensions} from './extension-host.js';
 import {ordinaryProfile} from './contracts-v8.js';
 import {groupExists,signalGroup} from './process-group.js';
 import {CodemodeGuard,assertCodemodeRoots,codemodeDeclarations,materializeCodemode} from './codemode-host.js';
@@ -84,7 +86,10 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     if(!/^\/tmp\/mfpy-[A-Za-z0-9]+$/.test(scratch)||await fs.realpath(scratch)!==scratch||!stat.isDirectory()||
        (stat.mode&0o777)!==0o700||stat.uid!==process.getuid?.())refuse('Python R1 scratch directory changed','UNSUPPORTED_CAPABILITY');
   }
-  const portable=loaded.profile.schema==='millforge-profile/v7',{evidence}=input.runtime;
+  // A v8 profile runs as its v7 form plus the extensions it selects.
+  const extended=loaded.profile.schema==='millforge-profile/v8'?loaded.profile:undefined;
+  const portable=extended?portableProfile(extended):loaded.profile.schema==='millforge-profile/v7'?loaded.profile:undefined,{evidence}=input.runtime;
+  const exposure=extended?new ToolExposure(extended):undefined;
   const codemode=loaded.profile.schema==='millforge-profile/v3',successor=loaded.profile.schema!=='millforge-profile/v1';let run=await prepareCapture(input.dir,loaded,input.request,successor);await fs.mkdir(path.join(input.dir,'pi','bin'),{recursive:true,mode:0o700});await fs.mkdir(path.join(input.dir,'tmp'),{mode:0o700});if(codemode)await fs.mkdir(path.join(input.dir,'pi','codemode-loader'),{mode:0o700});
   if(process.env.PI_OFFLINE!=='1'||process.env.PI_CODING_AGENT_DIR!==path.join(input.dir,'pi')||process.env.TMPDIR!==path.join(input.dir,'tmp'))refuse('worker environment was not prepared','UNSUPPORTED_CAPABILITY');
   if(codemode&&(process.env.PI_CODEMODE_MAX_WORKERS!=='1'||process.env.HOME!==path.join(input.dir,'pi')||process.env.TMP!==process.env.TMPDIR||process.env.TEMP!==process.env.TMPDIR))refuse('codemode worker environment was not prepared','UNSUPPORTED_CAPABILITY');
@@ -295,7 +300,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     }catch(error){problem??=publicError(error);controller.abort();throw problem;}
   };
   try{
-    binding=await createBinding({profile:loaded.profile.schema==='millforge-profile/v7'?ordinaryProfile(loaded.profile):loaded.profile,sourceCommit:evidence.pi.source_commit,...(evidence.trial_origin?{fetch:trialFetch(evidence.trial_origin)}:{}),limits,signal:controller.signal,deadline,onTrace:emit,profileDigest:loaded.digest,...(query?{queryRootAllowed:()=>{observeStop();return !problem&&pending.size===0;}}:{}),...(pythonObserver?{pythonObserver}:{}),...(getCredential?{getCredential:async()=>{const value=await getCredential();if(value===undefined)delete input.credential;else input.credential=value;return value;}}:{}),...(input.authHome?{authHome:input.authHome}:{}),...(input.credential===undefined?{}:{credential:input.credential})});
+    binding=await createBinding({profile:portable?ordinaryProfile(portable):loaded.profile as Exclude<Profile,ProfileV7|ProfileV8>,...(exposure?{onTools:(names:string[])=>exposure.request(names)}:{}),sourceCommit:evidence.pi.source_commit,...(evidence.trial_origin?{fetch:trialFetch(evidence.trial_origin)}:{}),limits,signal:controller.signal,deadline,onTrace:emit,profileDigest:loaded.digest,...(query?{queryRootAllowed:()=>{observeStop();return !problem&&pending.size===0;}}:{}),...(pythonObserver?{pythonObserver}:{}),...(getCredential?{getCredential:async()=>{const value=await getCredential();if(value===undefined)delete input.credential;else input.credential=value;return value;}}:{}),...(input.authHome?{authHome:input.authHome}:{}),...(input.credential===undefined?{}:{credential:input.credential})});
     if(successor)run=await publishPreparedInputs(run);
     let prompt=loaded.profile.instructions,schemas:{name:string;sha256:string}[]=[],names:string[]=[];
     if(loaded.profile.mode==='agent'){
@@ -311,11 +316,22 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
         guard=new CodemodeGuard({profile:loaded.profile,limits,deadline,signal:controller.signal,emit,emitEnd,problem:()=>problem,stop:error=>{if(error.code==='CLOSURE_UNCERTAIN')problem=error;else problem??=error;controller.abort();},verify:async()=>{await verifyExecutables(input.tools,process.env.PATH??'');await emptyOwnedBin(path.join(input.dir,'pi'));},truncated:nativeTruncated});
         const materializer=await materializeCodemode(pi,path.join(input.dir,'pi'),guard);resources.getExtensions=()=>materializer.getExtensions();resources.reload=async()=>{await assertCodemodeRoots(path.join(input.dir,'pi'));await materializer.reload();await assertCodemodeRoots(path.join(input.dir,'pi'));};
       }
+      if(extended){
+        const factories=new Map<ExtensionId,ExtensionFactory>();
+        if(selects(extended,'pi-tool-search/v1'))factories.set('pi-tool-search/v1',pi.createToolSearchExtension());
+        const loader=await loadExtensions(pi,path.join(input.dir,'pi'),factories);resources.getExtensions=()=>loader.getExtensions();resources.reload=()=>loader.reload();
+      }
       const customTools:ToolDefinition[]=loaded.profile.tools.includes('bash')?[pi.createBashToolDefinition(input.request.workspace!,{operations:processes.operations(),exposeSessionEnvironment:false}) as unknown as ToolDefinition]:[]; // SDK customTools erases the native schema generic; native definition/data remain unchanged.
       if(python)customTools.push({name:pythonToolName,label:'Python',description:'Run Python in the invocation kernel. Print a small text observation.',parameters:pythonToolSchema as unknown as ToolDefinition['parameters'],execute:runPython});
-      ({session}=await pi.createAgentSession({cwd:input.request.workspace!,agentDir:path.join(input.dir,'pi'),modelRuntime:runtime,model:binding.model,thinkingLevel:binding.thinkingLevel??'off',scopedModels:[{model:binding.model,thinkingLevel:binding.thinkingLevel??'off'}],tools:codemode?[...loaded.profile.tools,'codemode']:loaded.profile.tools,customTools,resourceLoader:resources,sessionManager:pi.SessionManager.inMemory(input.request.workspace!),settingsManager:pi.SettingsManager.inMemory({retry:{enabled:false,maxRetries:0,provider:{maxRetries:0}},compaction:{enabled:false},cacheWarming:'off'},codemode||python?{projectTrusted:false}:{})}));
+      if(extended){
+        const deferred=deferredTools(extended),bash=deferred.includes('bash')?[pi.createBashToolDefinition(input.request.workspace!,{operations:processes.operations(),exposeSessionEnvironment:false}) as unknown as ToolDefinition]:[];
+        customTools.push(...bash.map(tool=>({...tool,exposure:'deferred' as const})),...deferredDefinitions(pi,deferred.filter(name=>name!=='bash'),input.request.workspace!));
+      }
+      ({session}=await pi.createAgentSession({cwd:input.request.workspace!,agentDir:path.join(input.dir,'pi'),modelRuntime:runtime,model:binding.model,thinkingLevel:binding.thinkingLevel??'off',scopedModels:[{model:binding.model,thinkingLevel:binding.thinkingLevel??'off'}],tools:extended?[...initialTools(extended),...deferredTools(extended)]:codemode?[...loaded.profile.tools,'codemode']:loaded.profile.tools,customTools,resourceLoader:resources,sessionManager:pi.SessionManager.inMemory(input.request.workspace!),settingsManager:pi.SettingsManager.inMemory({retry:{enabled:false,maxRetries:0,provider:{maxRetries:0}},compaction:{enabled:false},cacheWarming:'off'},codemode||python||extended?{projectTrusted:false}:{})}));
       const scoped=session.scopedModels[0];if(successor&&(session.thinkingLevel!==binding.thinkingLevel||session.scopedModels.length!==1||!scoped||scoped.thinkingLevel!==binding.thinkingLevel||canonical(scoped.model as unknown as Obj)!==canonical(binding.model as unknown as Obj)))refuse('native session reasoning/model differs from admission','UNSUPPORTED_CAPABILITY');
-      session.agent.toolExecution='sequential';names=session.getActiveToolNames();schemas=names.map(name=>({name,sha256:hash(canonical(session!.getToolDefinition(name)!.parameters as Json))}));prompt=session.systemPrompt;if(loaded.profile.schema==='millforge-profile/v3')declarations=codemodeDeclarations(session,loaded.profile);
+      // Pi activates every allowed name at first. The deferred tools stay registered, but only a search may declare them.
+      if(extended)session.setActiveToolsByName(initialTools(extended));
+      session.agent.toolExecution='sequential';names=session.getActiveToolNames();schemas=names.map(name=>({name,sha256:hash(canonical(session!.getToolDefinition(name)!.parameters as Json))}));prompt=session.systemPrompt;if(loaded.profile.schema==='millforge-profile/v3')declarations=codemodeDeclarations(session,loaded.profile);if(extended)declarations=extensionCapture(session,extended);
       const nativeBefore=session.agent.beforeToolCall,nativeAfter=session.agent.afterToolCall;
       if(pythonObserver)session.agent.beforeToolCall=async(ctx,s)=>{
         try{
@@ -330,7 +346,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
           return result;
         }catch(error){problem??=publicError(error);controller.abort();throw problem;}
       };
-      else if(!codemode)session.agent.beforeToolCall=async(ctx,s)=>{try{if(problem)throw problem;if(controller.signal.aborted||performance.now()>=deadline)refuse('tool deadline reached','TIMEOUT');await verifyExecutables(input.tools,process.env.PATH??'');if(ctx.toolCall.name==='find'||ctx.toolCall.name==='grep')await emptyOwnedBin(path.join(input.dir,'pi'));const result=await nativeBefore?.(ctx,s);const call=toolTimers.get(ctx.toolCall.id);if(call&&performance.now()>=call.deadline)refuse('native tool deadline expired','TIMEOUT');return result;}catch(error){problem??=publicError(error);controller.abort();throw problem;}};
+      else if(!codemode)session.agent.beforeToolCall=async(ctx,s)=>{try{if(problem)throw problem;if(exposure&&!exposure.declared(ctx.toolCall.name))return {block:true,reason:`Tool ${ctx.toolCall.name} is not declared in this request.`};if(controller.signal.aborted||performance.now()>=deadline)refuse('tool deadline reached','TIMEOUT');await verifyExecutables(input.tools,process.env.PATH??'');if(ctx.toolCall.name==='find'||ctx.toolCall.name==='grep')await emptyOwnedBin(path.join(input.dir,'pi'));const result=await nativeBefore?.(ctx,s);const call=toolTimers.get(ctx.toolCall.id);if(call&&performance.now()>=call.deadline)refuse('native tool deadline expired','TIMEOUT');return result;}catch(error){problem??=publicError(error);controller.abort();throw problem;}};
       session.agent.afterToolCall=async(ctx,s)=>nativeAfter?.(ctx,s);
       session.subscribe(event=>{try{
         if(event.type==='agent_settled')settled=true;
@@ -343,17 +359,18 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
           return;
         }
         if(event.type==='tool_execution_start'){
-          if(pending.size||seen.has(event.toolCallId))refuse('duplicate or parallel tool identity','TOOL_ERROR');if(tools>=limits.tool_calls)refuse('tool call ceiling reached','LIMIT_EXHAUSTED');
+          if(pending.size||seen.has(event.toolCallId))refuse('duplicate or parallel tool identity','TOOL_ERROR');if(tools>=limits.tool_calls)refuse('tool call ceiling reached','LIMIT_EXHAUSTED');if(exposure&&!exposure.known(event.toolName))refuse('the model called a tool outside the profile','TOOL_ERROR');
           emit('tool_start',{call_id:event.toolCallId,name:event.toolName,arguments:object(event.args)});seen.add(event.toolCallId);pending.add(event.toolCallId);tools++;const callId=event.toolCallId,callDeadline=Math.min(deadline,performance.now()+limits.tool_timeout_seconds*1000);toolTimers.set(callId,{deadline:callDeadline,timer:setTimeout(()=>{if(pending.has(callId)){problem??=new MillforgeError('TIMEOUT','native tool deadline expired');controller.abort();}},Math.max(1,callDeadline-performance.now()))});
         }
         if(event.type==='tool_execution_end'){
           if(!pending.has(event.toolCallId))refuse('orphan tool result','TOOL_ERROR');const call=toolTimers.get(event.toolCallId);if(call)clearTimeout(call.timer);toolTimers.delete(event.toolCallId);if(call&&performance.now()>=call.deadline){problem??=new MillforgeError('TIMEOUT','native tool deadline expired');controller.abort();}
           const content=(event.result as {content?:{type:string;text?:string}[]}).content??[];const text=content.filter(c=>c.type==='text').map(c=>c.text??'').join('\n');
           emit('tool_end',{call_id:event.toolCallId,status:problem?.code==='TIMEOUT'?'timeout':event.isError?'failed':'completed',text,truncated:nativeTruncated(event.toolName,event.result)});pending.delete(event.toolCallId);
+          if(exposure&&event.toolName==='tool_search'&&!event.isError&&!problem){const names=exposure.loaded(event.result);if(names.length)emit('tools_exposed',{call_id:event.toolCallId,names,system_prompt_sha256:hash(session!.systemPrompt)});}
         }
       }catch(error){problem??=publicError(error);controller.abort();}});
     }else{prompt=[prompt,...loaded.profile.assets.map(a=>loaded.assets.get(a.path)!.toString('utf8'))].filter(Boolean).join('\n\n');}
-    const boundary=await finishCapture(run,{schema:portable?'millforge-capture/v8':query?'millforge-capture/v7':context?'millforge-capture/v6':python?'millforge-capture/v5':codemode?'millforge-capture/v4':successor?'millforge-capture/v3':'millforge-capture/v2',request_id:input.request.request_id,profile_digest:loaded.digest,limits,cwd:input.request.workspace,resources:loaded.resources,system_prompt:prompt,tool_names:names,tool_schemas:schemas,...declarations,...(query?{request_query:requestQuery}:{}),...(context?{request_context:context,python:{...python!.capture,bridge_protocol:query?queryBridgeProtocol:contextBridgeProtocol}}:python?{python:python.capture}:{}),binding:binding.binding,...(loaded.profile.schema==='millforge-profile/v1'?{credential_env:loaded.profile.model.credential_env}:{runtime_guards:currentRuntimeGuards}),...(portable?{runtime:evidence}:{}),versions:{millforge:millforgeVersion,pi:evidence.pi.version,node:process.versions.node,platform:process.platform},external_tools:input.tools});
+    const boundary=await finishCapture(run,{schema:extended?'millforge-capture/v9':portable?'millforge-capture/v8':query?'millforge-capture/v7':context?'millforge-capture/v6':python?'millforge-capture/v5':codemode?'millforge-capture/v4':successor?'millforge-capture/v3':'millforge-capture/v2',request_id:input.request.request_id,profile_digest:loaded.digest,limits,cwd:input.request.workspace,resources:loaded.resources,system_prompt:prompt,tool_names:names,tool_schemas:schemas,...declarations,...(query?{request_query:requestQuery}:{}),...(context?{request_context:context,python:{...python!.capture,bridge_protocol:query?queryBridgeProtocol:contextBridgeProtocol}}:python?{python:python.capture}:{}),binding:binding.binding,...(loaded.profile.schema==='millforge-profile/v1'?{credential_env:loaded.profile.model.credential_env}:{runtime_guards:currentRuntimeGuards}),...(portable?{runtime:evidence}:{}),versions:{millforge:millforgeVersion,pi:evidence.pi.version,node:process.versions.node,platform:process.platform},external_tools:input.tools});
     trace=new TraceWriter(input.dir,boundary,started);emit('capture',{profile_digest:loaded.digest});
     const abortCleanup=():void=>{
       // The R2 exchange owns interruption and keeps reading for the correlated cell end.
@@ -386,7 +403,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
   const status=problem?(problem.code==='CANCELLED'?'cancelled':problem.code==='TIMEOUT'?'timeout':'failed'):'completed';
   try{trace.append('terminal',{status,code:problem?.code??null});trace.append('closure',closure as unknown as Obj);}finally{trace.close();}
   if(binding.query&&!binding.query.ledger.closed())refuse('owned model iteration or response reader did not join','CLOSURE_UNCERTAIN');
-  const draft:Result={schema:portable?'millforge-result/v8':query?'millforge-result/v7':context?'millforge-result/v6':python?'millforge-result/v5':codemode?'millforge-result/v4':successor?'millforge-result/v3':'millforge-result/v2',request_id:input.request.request_id,profile_id:loaded.profile.profile_id,profile_digest:loaded.digest,mode:loaded.profile.mode,status,domain_outcome:problem?null:domain,output:problem?null:output,diagnostic:problem?{code:problem.code as RecordCode,message:problem.message}:null,counts:{...binding.query?.ledger.counts(),model_requests:trace.modelStarts,tool_calls:guard?.toolCalls??tools,...(guard?{nested_tool_calls:guard.nestedCalls}:{}),input_bytes:bytes(input.request.task)+input.request.context.reduce((sum,v)=>sum+bytes(v),0),output_bytes:outputBytes,trace_bytes:trace.size,usage:binding.usage() as unknown as Json,backend_requests:null,cost:null},timing:{started_at:input.startedAt,ended_at:new Date().toISOString(),elapsed_ms:performance.now()-started},closure,artifacts:[]};
+  const draft:Result={schema:extended?'millforge-result/v9':portable?'millforge-result/v8':query?'millforge-result/v7':context?'millforge-result/v6':python?'millforge-result/v5':codemode?'millforge-result/v4':successor?'millforge-result/v3':'millforge-result/v2',request_id:input.request.request_id,profile_id:loaded.profile.profile_id,profile_digest:loaded.digest,mode:loaded.profile.mode,status,domain_outcome:problem?null:domain,output:problem?null:output,diagnostic:problem?{code:problem.code as RecordCode,message:problem.message}:null,counts:{...binding.query?.ledger.counts(),model_requests:trace.modelStarts,tool_calls:guard?.toolCalls??tools,...(guard?{nested_tool_calls:guard.nestedCalls}:{}),input_bytes:bytes(input.request.task)+input.request.context.reduce((sum,v)=>sum+bytes(v),0),output_bytes:outputBytes,trace_bytes:trace.size,usage:binding.usage() as unknown as Json,backend_requests:null,cost:null},timing:{started_at:input.startedAt,ended_at:new Date().toISOString(),elapsed_ms:performance.now()-started},closure,artifacts:[]};
   return {draft,spills};
 }
 if(process.env.MILLFORGE_WORKER==='1'&&process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
