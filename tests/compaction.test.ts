@@ -32,11 +32,11 @@ function model(options: {window?: number; summary?: (body: Body, nth: number) =>
   });
 }
 const policy = {reserve_tokens: 3000, keep_recent_tokens: 1000, summary_requests: 6};
-interface Options {script?: Script; policy?: Obj | null; window?: number; limits?: Obj; api?: Api; extensions?: string[]; change?: Obj; onStart?: (child: ChildProcess, bodies: Body[]) => void}
-async function run({script = model(), policy: selected = policy, window = WINDOW, limits = {}, api = 'openai-completions', extensions = [], change = {}, onStart}: Options = {}) {
+interface Options {script?: Script; policy?: Obj | null; window?: number; capacity?: number; limits?: Obj; api?: Api; extensions?: string[]; change?: Obj; onStart?: (child: ChildProcess, bodies: Body[]) => void}
+async function run({script = model(), policy: selected = policy, window = WINDOW, capacity = window, limits = {}, api = 'openai-completions', extensions = [], change = {}, onStart}: Options = {}) {
   const scripted = await peer(api, script);
   try {
-    const all = [...(selected ? ['pi-compaction/v1'] : []), ...extensions].sort(), overrides = {name: 'fixture-model', input: ['text'], cost: null, reasoning: false, thinkingLevelMap: {}, contextWindow: window, maxTokens: 1024};
+    const all = [...(selected ? ['pi-compaction/v1'] : []), ...extensions].sort(), overrides = {name: 'fixture-model', input: ['text'], cost: null, reasoning: false, thinkingLevelMap: {}, contextWindow: capacity, maxTokens: 1024};
     const profile = featureProfile(scripted.origin, {model: {context_tokens: window, metadata: {source: 'operator', overrides}}, limits: {model_requests: 24, tool_calls: 16, ...limits}, ...(selected ? {compaction: selected} : {}), ...change},
       all, all.map(id => id.replace(/^(pi|millforge)-|\/v1$/g, '')), api);
     const seen = await invoke({profile, files, task, root: await temporary(roots), ...(onStart ? {onStart: child => onStart(child, scripted.bodies)} : {})});
@@ -69,6 +69,15 @@ describe('native compaction in finite runs', () => {
     if (process.env.MILLFORGE_MEASURE) console.log('MEASURED', api, JSON.stringify({compacted: seen.bodies.map(tokens), uncompressed: roomy.bodies.map(tokens), starts}));
   }, 60000);
 
+  it('uses the window of the profile when the model could take more', async () => {
+    const [seen, equal] = await Promise.all([run({capacity: 100000}), run()]);
+    expect([seen.code, seen.result!.output], JSON.stringify(seen.result?.diagnostic)).toEqual([0, 'C4']);
+    // Sizes can differ by a token, because the workspace paths differ.
+    const starts = events(seen, 'compaction_start').map(item => Number(item.tokens_before));
+    expect(starts).toHaveLength(events(equal, 'compaction_start').length);
+    expect(Math.min(...starts)).toBeGreaterThan(WINDOW - policy.reserve_tokens);
+  }, 30000);
+
   it('does nothing below the threshold', async () => {
     const seen = await run({window: 100000, script: model({window: 100000})});
     expect(seen.result!.output).toBe('C4');
@@ -99,12 +108,27 @@ describe('native compaction in finite runs', () => {
   it.each([
     ['a provider error', {status: 500}, 'INVALID_FINISH'],
     ['a truncated summary', {text: 'Goal', length: true}, 'INVALID_FINISH'],
+    ['an empty summary', {text: ' '}, 'INVALID_FINISH'],
   ])('ends the run on %s, without a retry', async (_name, step, code) => {
     const seen = await run({script: model({summary: () => step as Step})});
     expect(seen.result).toMatchObject({status: 'failed', diagnostic: {code}, closure: {worker: 'closed'}});
     expect(seen.bodies.filter(isSummary)).toHaveLength(1);
     expect(isSummary(seen.bodies.at(-1)!)).toBe(true);
     expect(statuses(seen)).toEqual(['failed']);
+  }, 30000);
+
+  it('runs no tool for a summary, and can summarize again later', async () => {
+    const seen = await run({script: model({summary: (body, nth) => nth ? {text: `Goal: name the bin. ${/valve-17 bin=C4/.exec(JSON.stringify(body))?.[0] ?? ''}`} : {tools: [['write', {path: 'effect.txt', content: 'x'}]]}})});
+    expect([seen.code, seen.result!.output, seen.result!.counts.tool_calls], JSON.stringify(seen.result?.diagnostic)).toEqual([0, 'C4', reads.length]);
+    expect(statuses(seen).slice(0, 2)).toEqual(['failed', 'completed']);
+    expect(await fs.readdir(seen.workspace)).not.toContain('effect.txt');
+  }, 30000);
+
+  it('ends the run when a summary takes too long', async () => {
+    const seen = await run({script: model({summary: () => ({hold: true})}), limits: {model_timeout_seconds: 1}});
+    expect(seen.result).toMatchObject({status: 'failed', closure: {worker: 'closed'}});
+    expect(isSummary(seen.bodies.at(-1)!)).toBe(true);
+    expect([statuses(seen), seen.bodies.filter(isSummary).length]).toEqual([['failed'], 1]);
   }, 30000);
 
   it('ends an interrupted summary as cancelled and keeps the saved inputs', async () => {
@@ -140,6 +164,9 @@ describe('native compaction in finite runs', () => {
       (trace: Trace[]) => { trace.splice(at('compaction_start'), 1); },
       (trace: Trace[]) => { trace[at('compaction_start')]!.payload.remaining = 1; },
       (trace: Trace[]) => { const {payload} = trace[at('compaction_start')]!; payload.requests = payload.requests === 1 ? 2 : 1; },
+      ...['TRIGGER', 'FINISHED', 'SUMMARY_LIMIT', 'FINAL_RESERVE'].map(reason => (trace: Trace[]) => {
+        const {requests, remaining} = trace[at('compaction_start')]!.payload; trace.splice(at('compaction_start'), 0, {...trace[at('compaction_start')]!, kind: 'compaction_skipped', payload: {trigger: 'threshold', reason, requests, remaining} as Obj});
+      }),
     ]) { const trace = structuredClone(seen.trace); change(trace); expect(() => reconcileCompactions(trace, seen.profile, 24)).toThrow(); }
     expect(() => reconcileCompactions(seen.trace, seen.profile, 8)).toThrow();
     expect((await command(['inspect', '--run', seen.out])).code).toBe(0);
@@ -162,7 +189,7 @@ describe('a split turn that needs two summaries', () => {
     let summaries = 0, calls = 0;
     const reply = (context: TranscriptContext): string | Call[] => {
       const last = context.messages.at(-1)!, text = JSON.stringify(last.content);
-      if (/<conversation>|# Conversation/.test(text)) { summaries++; return 'summary'; }
+      if (/<conversation>|# Conversation/.test(text)) { summaries++; guard.text('summary'); return 'summary'; }
       if (context.messages.some(message => message.role === 'user' && JSON.stringify(message.content).includes('second')) && calls < 5) { calls++; return [['log', {}]]; }
       return 'done';
     };
@@ -182,6 +209,13 @@ describe('a split turn that needs two summaries', () => {
     expect(records[0]).toEqual(['compaction_skipped', {trigger: 'threshold', reason: 'FINAL_RESERVE', requests: 2, remaining: 2}]);
     expect({summaries, text: seen.text}).toEqual({summaries: 0, text: 'done'});
   }, 20000);
+  it.each(['overflow', 'manual'])('cancels a compaction that Pi wants for another reason: %s', reason => {
+    const records: unknown[] = [], handlers = new Map<string, (event: unknown) => unknown>();
+    const guard = createCompactionGuard({policy, task: 'first', remaining: () => 9, emit: (...record) => { records.push(record); }, fail: () => {}});
+    void guard.factory({on: (name: string, handler: (event: unknown) => unknown) => { handlers.set(name, handler); }} as unknown as Parameters<typeof guard.factory>[0]);
+    expect(handlers.get('session_before_compact')!({reason, branchEntries: [], preparation: {isSplitTurn: false, messagesToSummarize: [{}], turnPrefixMessages: [], tokensBefore: 1}})).toEqual({cancel: true});
+    expect([records, guard.active()]).toEqual([[['compaction_skipped', {trigger: reason, reason: 'TRIGGER', requests: 1, remaining: 9}]], false]);
+  });
   it('cancels the compaction and stops the run when its record cannot be written', async () => {
     const failures: unknown[] = [], handlers = new Map<string, (event: unknown) => unknown>();
     const guard = createCompactionGuard({policy, task: 'first', remaining: () => 9, emit: () => { throw new Error('trace is full'); }, fail: error => { failures.push(error); }});

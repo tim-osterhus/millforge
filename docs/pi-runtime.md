@@ -370,14 +370,14 @@ estimates. Set `reserve_tokens` above `max_output_tokens`.
 - Pi can need two requests for one summary. Millforge knows the number before the
   first is sent, and skips the compaction if they would not leave a request for the
   answer.
-- There are no retries. If the provider fails or cuts off a summary, the run ends
-  with that error. Cancelling also stops a summary.
+- There are no retries. If the provider fails, cuts off a summary or returns an empty
+  one, the run ends with that error. Cancelling also stops a summary.
 - Only this trigger is used. A length stop or a context overflow ends the run as it
   does without compaction, and nothing is summarized after the final answer.
 
 The trace has `compaction_start` and `compaction_end` around the summary requests,
 or `compaction_skipped` with the reason: `FINAL_RESERVE`, `SUMMARY_LIMIT`,
-`FINISHED` or `TRIGGER`. The full tool results stay in the trace. `inspect` checks
+`FINISHED`, or `TRIGGER` if Pi ever asks for another kind of compaction. The full tool results stay in the trace. `inspect` checks
 the budget and the number of requests again.
 
 In a scripted task with an 8,000-token window, the run without compaction failed.

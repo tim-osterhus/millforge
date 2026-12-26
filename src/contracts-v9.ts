@@ -308,12 +308,15 @@ export function reconcileExposure(trace: readonly Trace[], profile: ProfileV8, p
 /** Follow compaction through a saved trace: the budget at each decision, and exactly the planned summary requests. */
 export function reconcileCompactions(trace: readonly Trace[], profile: ProfileV8, requestLimit: number): void {
   if (!profile.compaction) return;
-  let used = 0, spent = 0, running: {requests: number; first: number} | undefined, resumed = true;
+  let used = 0, spent = 0, running: {requests: number; first: number} | undefined, resumed = true, finished = false;
   for (const {kind, payload} of trace) {
-    if (kind === 'model_start') { used++; if (!running) resumed = true; }
+    if (kind === 'model_start') { if (finished) refuse('a request followed the final answer'); used++; if (!running) resumed = true; }
     if (kind === 'compaction_skipped' || kind === 'compaction_start') {
       const requests = Number(payload.requests), left = requestLimit - used;
       if (running || payload.remaining !== left) refuse('a compaction decision differs from the saved requests');
+      // Pi has other triggers, and only a run that goes on needs the space.
+      if ((payload.trigger !== 'threshold') !== (payload.reason === 'TRIGGER')) refuse('a compaction has another trigger than recorded');
+      finished ||= payload.reason === 'FINISHED';
       const allowed = left > requests && spent + requests <= profile.compaction.summary_requests;
       if (kind === 'compaction_start') {
         if (!allowed) refuse('a compaction exceeded its budget');
