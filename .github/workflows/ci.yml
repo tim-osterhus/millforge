@@ -19,6 +19,8 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
           cache: npm
+      # Pi's grep tool runs the ripgrep on PATH, and the runner image has none.
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep && rg --version
       - run: npm ci --ignore-scripts
       - run: npm run typecheck
       - run: npm run build
