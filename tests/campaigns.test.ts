@@ -275,6 +275,13 @@ describe('a campaign in the terminal UI', () => {
     seen.replies.show = () => ok({profile: {...seen.profile, schema: 'millforge-profile/v8', capabilities: {extensions: ['pi-tool-search/v1'], packages: []}, tool_search: {deferred: ['bash']}}});
     seen.answers.push([/Tools: read\nExtension: pi-tool-search\/v1 \{"deferred":\["bash"\]\}\nThe terminal UI cannot open this profile/, 'Back']);
     await seen.campaigns.select(seen.root);
+    // Long settings are shortened, and an older extension has none.
+    seen.replies.show = () => ok({profile: {...seen.profile, schema: 'millforge-profile/v8', capabilities: {extensions: ['millforge-reviewer/v1'], packages: []}, reviewer: {instructions: 'x'.repeat(5000)}}});
+    seen.answers.push([/Extension: millforge-reviewer\/v1 \{"instructions":"x{100,200}…\nThe terminal/, 'Back']);
+    await seen.campaigns.select(seen.root);
+    seen.replies.show = () => ok({profile: {...seen.profile, schema: 'millforge-profile/v5', capabilities: {extensions: ['python-exec/v1'], packages: []}}});
+    seen.answers.push([/Extension: python-exec\/v1\nThe terminal/, 'Back']);
+    await seen.campaigns.select(seen.root);
     await save(path.join(seen.root, 'campaign.json'), {...seen.campaign, library: null, baseline: {profile_path: 'own'}});
     await save(path.join(seen.root, 'own/profile.json'), {...seen.profile, profile_id: 'own'});
     await save(path.join(seen.dir, 'profiles/baseline/profile.json'), {...seen.profile, revision: 2});

@@ -22,6 +22,7 @@ const text = (value: Json | undefined): string => typeof value === 'string' ? va
 const visible = (value: string): string => value.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '\ufffd');
 /** A field of one line, so that a value cannot look like another field. */
 const one = (value: Json | undefined): string => text(value).replace(/\s+/g, ' ');
+const short = (line: string): string => line.length > 200 ? line.slice(0, 200) + '…' : line;
 const lines = (...items: (string | false | null | undefined)[]): string => visible(items.filter(item => typeof item === 'string').join('\n'));
 const count = (value: Json | undefined, unit: string): string => value === null || value === undefined ? `unknown ${unit}` : `${one(value)} ${unit}`;
 async function json(file: string): Promise<Obj> { return object(parseJson(await regularFile(file, maxFile))); }
@@ -267,7 +268,7 @@ export class Campaigns {
       `Profile: ${one(profile.profile_id)} r${profile.revision}${object(campaign.baseline).profile_digest === this.options.profileDigest ? ', the one of this session' : ', not the one of this session'}`,
       `Target: ${one(object(profile.model as unknown as Json).id)} at ${one(object(profile.model as unknown as Json).base_url)}`,
       proposal && `Proposals: ${proposal.kind === 'host_generate' ? 'on this computer' : 'in a container'}${proposal.auth_home ? ', with a stored sign-in' : ''}`,
-      `Task: ${task.length > 200 ? task.slice(0, 200) + '…' : task}`,
+      `Task: ${short(task)}`,
       `May change: ${one((campaign.mutable_fields as string[]).map(field => field.slice(1)).join(', ')) || 'nothing'}`,
       `Budget: at most ${count(budget.max_model_requests, 'model requests')}, ${count(budget.max_tool_calls, 'tool calls')} and ${count(budget.elapsed_seconds, 'seconds')} in ${slots.length} step${slots.length === 1 ? '' : 's'}`,
       `Owner: ${one(campaign.owner_id)}`);
@@ -381,7 +382,7 @@ export class Campaigns {
       const [before, after] = await Promise.all([loadProfile(path.join(dir, 'profiles', 'baseline')), loadProfile(path.join(dir, 'candidates', recommendation))]);
       if (after.digest !== digest) throw new Error(`the candidate ${recommendation} is not the one in the report`);
       const all = profileChanges(before, after).split('\n');
-      changes = [...all.slice(0, 20).map(line => line.length > 200 ? line.slice(0, 200) + '…' : line), ...(all.length > 20 ? [`… ${all.length - 20} more lines under "Show the changes of ${recommendation}"`] : [])].join('\n');
+      changes = [...all.slice(0, 20).map(short), ...(all.length > 20 ? [`… ${all.length - 20} more lines under "Show the changes of ${recommendation}"`] : [])].join('\n');
     }
     const planned = path.resolve(text(campaign.adoption_destination));
     let destination = planned;
@@ -445,8 +446,11 @@ export class Campaigns {
     if (!shown) return;
     const profile = object(shown.profile), model = object(profile.model), accept = 'Use it for new sessions';
     const terminal = ['millforge-profile/v1', 'millforge-profile/v2', 'millforge-profile/v7'].includes(text(profile.schema)) && profile.mode === 'agent' && object(model.auth ?? {}).kind !== 'oauth';
-    // An extension can add tools, so each is shown with its settings.
-    const added = (object(profile.capabilities).extensions as string[]).map(id => `Extension: ${one(id)} ${one(profile[extensions[id as ExtensionId]?.field ?? ''])}`);
+    // An extension can add tools, so each is shown with its settings. Older profiles have extensions without settings.
+    const added = (object(profile.capabilities).extensions as string[]).map(id => {
+      const settings = profile[extensions[id as ExtensionId]?.field ?? ''];
+      return `Extension: ${one(id)}${settings === undefined ? '' : ' ' + short(one(settings))}`;
+    });
     if (await ui.select(lines(`${one(profile.profile_id)} r${one(profile.revision)} in ${dir}`, `Model: ${one(model.id)} at ${one(model.base_url)}`, `Tools: ${(profile.tools as string[]).join(', ') || 'none'}`, ...added,
       !terminal && 'The terminal UI cannot open this profile. It works with millforge run.', 'This session keeps its profile.'), [accept, back]) !== accept) return;
     const selected = await run('select');

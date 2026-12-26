@@ -73,6 +73,7 @@ export async function launchInteractive(
   for (const stream of [process.stdout, process.stderr]) stream.on('error', () => {});
 
   try {
+    const {pi, state} = runtime.evidence, installed = await realpath(dirname(findPackageJSON('@earendil-works/pi-coding-agent', import.meta.url)!));
     // The host imports Pi at startup, so this is the last point where a changed file can be refused.
     recheckRuntime(runtime);
     // Inherit the real foreground terminal. IPC keeps the selected credential out of argv and the child/tool environment.
@@ -96,7 +97,6 @@ export async function launchInteractive(
     };
     for (const signal of signals) process.on(signal, forward);
     try {
-      const {pi, state} = runtime.evidence, installed = await realpath(dirname(findPackageJSON('@earendil-works/pi-coding-agent', import.meta.url)!));
       const input: InteractiveInput = {root, loaded, pi: {version: pi.version, state, root: installed}, home: homedir(), ...(credential === undefined ? {} : {credential}),
         ...(runtime.evidence.trial_origin ? {trialOrigin: runtime.evidence.trial_origin} : {})};
       const exit = await new Promise<{code: number | null; signal: NodeJS.Signals | null}>((resolve, reject) => {
