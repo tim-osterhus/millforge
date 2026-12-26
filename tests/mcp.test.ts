@@ -111,12 +111,12 @@ describe('one selected MCP server in finite runs', () => {
     ['the name of another tool', {extra: ['get_fixture-token-1']}],
   ])('refuses a selected value in %s, before any request', async (_name, fault) => {
     const seen = await run({fault, env: {PARTS_TOKEN: 'fixture-token-1'}, binding: value => ({...value, environment: ['PARTS_TOKEN']})});
-    expect([seen.code, seen.message, seen.bodies.length, seen.alive]).toEqual([2, 'the MCP server lists its tools with the value of a selected environment variable', 0, []]);
+    expect([seen.code, seen.message, seen.bodies.length, seen.alive]).toEqual([2, 'the MCP server lists its tools with the value of the environment variable PARTS_TOKEN', 0, []]);
     expect(seen.stderr).not.toContain('fixture-token-1');
   }, 30000);
 
-  it('takes a selected value that is also the name of the selected tool', async () => {
-    const seen = await run({env: {PARTS_TOOL: 'lookup_part'}, binding: value => ({...value, environment: ['PARTS_TOOL']})});
+  it('takes selected values that are also the name of the selected tool or fixed by the protocol', async () => {
+    const seen = await run({env: {PARTS_TOOL: 'lookup_part', ACCESS: 'readOnly', KIND: 'required'}, binding: value => ({...value, environment: ['PARTS_TOOL', 'ACCESS', 'KIND']})});
     expect([seen.code, seen.result?.output], seen.stderr).toEqual([0, task.answer]);
   }, 30000);
 

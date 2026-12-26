@@ -20,6 +20,9 @@ const isObject = (value: unknown): value is Obj => typeof value === 'object' && 
 /** Requests and notifications that Pi may send. Anything else would reach a part of the server that nobody selected. */
 const outgoing = new Set(['initialize', 'ping', 'tools/list', 'tools/call', 'notifications/initialized', 'notifications/cancelled']);
 
+/** Property names that MCP and JSON Schema define. They are in every tool or in most, whatever a selected variable has. */
+const fixedNames = new Set(['description', 'inputSchema', 'outputSchema', 'annotations', 'readOnlyHint', 'destructiveHint', 'idempotentHint', 'openWorldHint', 'properties', 'required', 'additionalProperties']);
+
 export interface McpHostOptions {
   selection: McpSelection;
   server: AdmittedMcp;
@@ -200,10 +203,14 @@ export class McpHost {
   /** Applied to what the server returns, so that a selected variable reaches neither the model nor a record through it. */
   redact(text: string): string { return this.secrets.reduce((value, secret) => value.split(secret).join('[redacted]'), text); }
 
-  /** Whether a selected variable is in a value, also in a property name or a number. */
-  private reveals(value: unknown): boolean {
-    if (typeof value !== 'object' || value === null) return this.redact(String(value)) !== String(value);
-    return Object.entries(value).some(([key, item]) => !Array.isArray(value) && this.reveals(key) || this.reveals(item));
+  /** The name of a selected variable whose value is in this one, also in a property name or a number. */
+  private revealed(value: unknown): string | undefined {
+    if (typeof value !== 'object' || value === null) return Object.entries(this.options.server.environment).find(([, secret]) => this.secrets.includes(secret) && String(value).includes(secret))?.[0];
+    for (const [key, item] of Object.entries(value)) {
+      const name = (Array.isArray(value) || fixedNames.has(key) ? undefined : this.revealed(key)) ?? this.revealed(item);
+      if (name !== undefined) return name;
+    }
+    return undefined;
   }
 
   /** Pi's extension with this server only. No configuration file, sign-in, browser or default transport is used. */
@@ -272,7 +279,8 @@ export class McpHost {
     const found = tools.find(tool => tool.name === selection.tool);
     // The model sees the selected tool as it was pinned, and the capture has every name. Neither can be redacted.
     // The selected name itself comes from the profile, so it reveals nothing.
-    if (names.some(item => item !== selection.tool && this.reveals(item)) || found && this.reveals({...found, name: ''})) refuse('the MCP server lists its tools with the value of a selected environment variable', 'UNSUPPORTED_CAPABILITY');
+    const variable = this.revealed([names.filter(item => item !== selection.tool), {...found, name: ''}]);
+    if (variable !== undefined) refuse(`the MCP server lists its tools with the value of the environment variable ${variable}`, 'UNSUPPORTED_CAPABILITY');
     if (!found) refuse(`the MCP server does not offer ${selection.tool}. It offers: ${names.join(', ').slice(0, 1000)}`, 'UNSUPPORTED_CAPABILITY');
     const sha256 = hash(canonical(found));
     if (sha256 !== selection.tool_sha256) refuse(`the MCP tool ${selection.tool} has the digest ${sha256}, which differs from the profile`, 'UNSUPPORTED_CAPABILITY');
