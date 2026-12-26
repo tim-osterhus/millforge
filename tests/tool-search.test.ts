@@ -2,12 +2,16 @@ import {spawnSync} from 'node:child_process';
 import {existsSync} from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import * as pi from '@earendil-works/pi-coding-agent';
 import {afterEach, describe, expect, it} from 'vitest';
 import {type Obj, type Trace, validateCapture, validateProfile, validateRequest} from '../src/contracts.js';
 import {type ProfileV8, portableProfile, reconcileExposure} from '../src/contracts-v9.js';
-import {hasChecks} from '../src/contracts-v8.js';
+import {hasChecks, ordinaryProfile} from '../src/contracts-v8.js';
+import {createBinding} from '../src/bindings.js';
+import {ToolExposure, loadExtensions} from '../src/extension-host.js';
+import {hash} from '../src/profile.js';
 import {writeTrace} from '../src/artifacts.js';
-import {type Api, type Body, type Script, cli, events, featureProfile, invoke, lastText, peer, temporary, toolNames} from './support/features.js';
+import {type Api, type Body, type Script, cli, command, events, featureProfile, invoke, lastText, peer, temporary, toolNames} from './support/features.js';
 // @ts-expect-error The fixture is plain JavaScript, so that Node can also run it as a server.
 import {table, task} from './fixtures/lookup/lookup.mjs';
 
@@ -39,7 +43,12 @@ describe('tool search in finite runs', () => {
     // Neither the schema nor the name of an undeclared tool reaches the model before the search.
     expect(JSON.stringify(seen.bodies[0])).not.toMatch(/grep|regex/i);
     expect(JSON.stringify(seen.bodies)).not.toContain('"write"');
-    expect(events(seen, 'tools_exposed')).toEqual([{call_id: 'call-0-0', names: ['grep'], system_prompt_sha256: expect.stringMatching(/^[a-f0-9]{64}$/)}]);
+    expect(events(seen, 'tools_exposed')).toEqual([{call_id: 'call-0-0', names: ['grep']}]);
+    // The recorded digests are those of the system prompts that were sent. A found tool adds its own lines.
+    const prompts = seen.bodies.map(body => { const part = body.system ?? body.messages[0]!.content!; return typeof part === 'string' ? part : (part as Obj[]).map(item => item.text).join(''); });
+    expect(events(seen, 'provider_payload').map(item => item.system_prompt_sha256)).toEqual(prompts.map(hash));
+    expect(prompts[0]).toBe(seen.capture.system_prompt);
+    expect([prompts[1] === prompts[0], prompts[2] === prompts[1]]).toEqual([false, true]);
     const sizes = events(seen, 'provider_payload').map(item => item.declared_bytes);
     expect(sizes).toEqual(seen.bodies.map(body => Buffer.byteLength(JSON.stringify(body.tools))));
     expect(seen.result!.counts.tool_calls).toBe(2);
@@ -118,7 +127,55 @@ describe('tool search in finite runs', () => {
   }, 30000);
 });
 
+describe('checks behind Pi', () => {
+  it('does not send a request with a tool that no search has added', async () => {
+    const profile = deferring('http://127.0.0.1:1', ['grep']) as unknown as ProfileV8, exposure = new ToolExposure(profile), api = await import('@earendil-works/pi-ai');
+    let sent = 0;
+    const binding = async () => createBinding({profile: ordinaryProfile(portableProfile(profile)), profileDigest: '0'.repeat(64), limits: profile.limits, signal: new AbortController().signal, deadline: performance.now() + 30000,
+      onTrace: () => {}, onTools: names => exposure.request(names), fetch: async () => { sent++; return new Response('', {status: 500}); }});
+    const tool = (name: string) => ({name, description: name, parameters: {type: 'object', properties: {}}}) as never;
+    const ask = async (names: string[]) => {
+      const {provider, model} = await binding();
+      return (await provider.streamSimple(model, api.normalizeContext({systemPrompt: 'x', messages: [{role: 'user', content: 'x', timestamp: 1}], tools: names.map(tool)}), {}).result()).errorMessage;
+    };
+    expect(await ask(['read', 'tool_search', 'grep'])).toContain('a request declares tools that the profile has not exposed');
+    expect(await ask(['read'])).toContain('a request declares tools that the profile has not exposed');
+    expect(sent).toBe(0);
+    await ask(['read', 'tool_search']);
+    expect(sent).toBe(1);
+  }, 20000);
+
+  it.each<[string, (api: pi.ExtensionAPI) => void]>([
+    ['another tool', api => api.registerTool({name: 'extra', label: 'extra', description: 'x', parameters: {type: 'object', properties: {}} as never, execute: async () => ({content: [], details: {}})})],
+    ['a handler', api => { api.on('context', () => undefined); }],
+    ['a command', api => api.registerCommand('extra', {description: 'x', handler: async () => {}})],
+    ['a provider', api => api.registerProvider('extra', {baseUrl: 'http://127.0.0.1:1', api: 'openai-completions', apiKey: 'x', models: []} as never)],
+    ['an error', () => { throw new Error('broken'); }],
+  ])('refuses a factory that registers %s', async (_name, more) => {
+    const load = async (factory: pi.ExtensionFactory) => loadExtensions(pi, await temporary(roots), new Map([['pi-tool-search/v1', factory]]));
+    const reviewed = pi.createToolSearchExtension();
+    await expect(load(reviewed)).resolves.toBeDefined();
+    await expect(load(async api => { await reviewed(api); more(api); })).rejects.toMatchObject({code: 'UNSUPPORTED_CAPABILITY'});
+  });
+});
+
 describe('profile v8 and records v9', () => {
+  it('works with every profile command', async () => {
+    const root = await temporary(roots), at = (name: string) => path.join(root, name), first = deferring('http://127.0.0.1:1', ['grep']);
+    const run = async (...args: string[]) => { const seen = await command(['profile', ...args], {HOME: root}); expect(seen.code, seen.stderr).toBe(0); return seen.stdout ? JSON.parse(seen.stdout) as Obj : {}; };
+    await fs.writeFile(at('one.json'), JSON.stringify(first));
+    await fs.writeFile(at('two.json'), JSON.stringify({...first, tool_search: {deferred: ['grep', 'write']}}));
+    await run('create', at('a'), '--from', at('one.json'));
+    await run('edit', at('a'), '--from', at('two.json'));
+    await run('clone', at('a'), at('b'), '--id', 'copy');
+    await run('export', at('a'), at('c')); await run('import', at('c'), at('d'));
+    expect((await run('validate', at('d'))).digest).toBe((await run('show', at('a'))).digest);
+    expect((await run('show', at('b'))).profile).toMatchObject({profile_id: 'copy', tool_search: {deferred: ['grep', 'write']}});
+    await run('restore', at('a'), '--revision', '1');
+    expect((await run('show', at('a'))).profile).toMatchObject({revision: 3, tool_search: {deferred: ['grep']}});
+    expect(JSON.stringify(await run('diff', at('a'), at('d')))).toContain('/tool_search/deferred');
+  }, 30000);
+
   const profile = (change: Obj = {}) => ({...deferring('http://127.0.0.1:1', ['grep', 'find']), ...change});
   it('accepts an exact selection and derives its requirements', () => {
     expect(validateProfile(profile())).toMatchObject({schema: 'millforge-profile/v8'});
@@ -144,7 +201,8 @@ describe('profile v8 and records v9', () => {
     const seen = await run([{tools: [['tool_search', search]]}, {tools: [['grep', {pattern: 'valve-17', path: 'parts.txt'}]]}, answer], ['grep', 'write']);
     const at = (kind: string, nth = 0) => seen.trace.findIndex(item => item.kind === kind && nth-- === 0);
     const altered = (change: (trace: Trace[]) => void) => { const trace = structuredClone(seen.trace); change(trace); return trace; };
-    expect(() => reconcileExposure(seen.trace, seen.profile)).not.toThrow();
+    const prompt = hash(String(seen.capture.system_prompt));
+    expect(() => reconcileExposure(seen.trace, seen.profile, prompt)).not.toThrow();
     for (const change of [
       (trace: Trace[]) => { (trace[at('provider_payload')]!.payload.declared_tools as string[]).push('grep'); },
       (trace: Trace[]) => { (trace[at('provider_payload', 1)]!.payload.declared_tools as string[]).pop(); },
@@ -152,7 +210,9 @@ describe('profile v8 and records v9', () => {
       (trace: Trace[]) => { trace[at('tools_exposed')]!.payload.names = ['write']; },
       (trace: Trace[]) => { trace[at('tool_end')]!.payload.status = 'failed'; },
       (trace: Trace[]) => { trace[at('tool_start', 1)]!.payload.name = 'write'; },
-    ]) expect(() => reconcileExposure(altered(change), seen.profile)).toThrow();
+      (trace: Trace[]) => { trace[at('provider_payload')]!.payload.system_prompt_sha256 = hash('another'); },
+      (trace: Trace[]) => { trace[at('provider_payload', 2)]!.payload.system_prompt_sha256 = hash('another'); },
+    ]) expect(() => reconcileExposure(altered(change), seen.profile, prompt)).toThrow();
     // A name outside the profile fails on its own record.
     const outside = altered(trace => { trace[at('tools_exposed')]!.payload.names = ['bash']; });
     await expect(writeTrace(seen.out, outside)).rejects.toMatchObject({message: 'a search exposed a tool outside the profile'});

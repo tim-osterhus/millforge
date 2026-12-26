@@ -217,16 +217,15 @@ export function validateTraceV9(value: unknown, profile: ProfileV8, request: Req
   const {payload: found, kind, ...envelope} = trace, all = [...initialTools(profile), ...deferredTools(profile)];
   let payload = object(found), common = kind;
   if (kind === 'provider_payload') {
-    const {declared_tools: declared, declared_bytes: size, ...rest} = payload;
+    const {declared_tools: declared, declared_bytes: size, system_prompt_sha256: prompt, ...rest} = payload;
     if (uniqueStrings(declared, 64).some(name => !all.includes(name))) refuse('a request declared a tool outside the profile');
-    integer(size);
+    integer(size); digest(prompt);
     payload = rest;
   } else if (kind === 'tools_exposed') {
     // The common checks validate the envelope and the call ID.
-    const event = exact(payload, ['call_id', 'names', 'system_prompt_sha256']);
+    const event = exact(payload, ['call_id', 'names']);
     const names = uniqueStrings(event.names, 64);
     if (!names.length || names.some(name => !deferredTools(profile).includes(name))) refuse('a search exposed a tool outside the profile');
-    digest(event.system_prompt_sha256);
     common = 'tool_end';
     payload = {call_id: event.call_id!, status: 'completed', text: '', truncated: false};
   } else if (kind === 'tool_observation') {
@@ -272,9 +271,12 @@ export function validateResultV9(value: unknown, profile: ProfileV8, request: Re
   return result as unknown as ResultV9;
 }
 
-/** Follow exposure through a saved trace: each request declares exactly the tools exposed before it, and nothing else ran. */
-export function reconcileExposure(trace: readonly Trace[], profile: ProfileV8): void {
-  let declared = new Set(initialTools(profile)), next = new Set(declared), search: string | undefined, name = '', ended: Obj | undefined, summarizing = false;
+/**
+ * Follow exposure through a saved trace: each request declares exactly the tools exposed before it, and nothing else ran.
+ * The system prompt starts as captured (`prompt` is its digest) and changes only when a search adds tools.
+ */
+export function reconcileExposure(trace: readonly Trace[], profile: ProfileV8, prompt: string): void {
+  let declared = new Set(initialTools(profile)), next = new Set(declared), search: string | undefined, name = '', ended: Obj | undefined, summarizing = false, added = false;
   for (const {kind, payload} of trace) {
     if (kind !== 'tools_exposed' && kind !== 'tool_end') ended = undefined;
     if (kind === 'compaction_start' || kind === 'compaction_end') summarizing = kind === 'compaction_start';
@@ -282,6 +284,9 @@ export function reconcileExposure(trace: readonly Trace[], profile: ProfileV8): 
       if ((payload.declared_tools as string[]).length) refuse('a summary request declared tools');
     } else if (kind === 'provider_payload') {
       declared = new Set(next);
+      if (payload.system_prompt_sha256 !== prompt && !added) refuse('a request has another system prompt than the capture');
+      prompt = String(payload.system_prompt_sha256);
+      added = false;
       if (!same(sorted(payload.declared_tools as string[]), sorted([...declared]))) refuse('a request declared other tools than the trace exposed');
     } else if (kind === 'tool_start') {
       name = String(payload.name);
@@ -294,6 +299,7 @@ export function reconcileExposure(trace: readonly Trace[], profile: ProfileV8): 
       if (search === undefined || payload.call_id !== search || ended?.call_id !== search || ended.status !== 'completed' ||
           names.some(item => next.has(item))) refuse('tools were exposed outside a completed search');
       next = new Set([...next, ...names]);
+      added = true;
       ended = undefined;
     }
   }
@@ -377,12 +383,15 @@ export function reconcileObservations(trace: readonly Trace[], profile: ProfileV
   return found;
 }
 
-/** Names and encoded size of the tools in one outgoing request. */
-export function requestTools(payload: Obj): {names: string[]; size: number} {
+const plain = (value: unknown): string => typeof value === 'string' ? value : Array.isArray(value) ? value.map(part => String(object(part).text ?? '')).join('') : '';
+/** Names and encoded size of the tools in one outgoing request, and its system prompt. */
+export function requestTools(payload: Obj): {names: string[]; size: number; system: string} {
   const declared = payload.tools === undefined ? [] : list(payload.tools, 256);
   const names = declared.map(item => {
     const tool = object(item), body = tool.function ?? tool.custom;
     return String(body === undefined ? tool.name : object(body).name);
   });
-  return {names, size: declared.length ? bytes(JSON.stringify(declared)) : 0};
+  const first = Array.isArray(payload.messages) && payload.messages.length ? object(payload.messages[0]) : {};
+  const system = payload.system ?? (['system', 'developer'].includes(String(first.role)) ? first.content : '');
+  return {names, system: plain(system), size: declared.length ? bytes(JSON.stringify(declared)) : 0};
 }

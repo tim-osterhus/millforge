@@ -326,8 +326,9 @@ runs do not need.
 
 Runs write capture, trace and result v9. The capture lists the extensions and the
 deferred tools with the digests of their schemas and descriptions. Each
-`provider_payload` record has the declared tool names and their size, and
-`tools_exposed` names what a search added. `inspect` checks that these agree.
+`provider_payload` record has the declared tool names, their size and the digest of
+the system prompt, which gets a few lines for each found tool. `tools_exposed` names
+what a search added. `inspect` checks that these agree.
 
 ### Tool observer
 

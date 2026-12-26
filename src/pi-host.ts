@@ -384,7 +384,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
           if(!pending.has(event.toolCallId))refuse('orphan tool result','TOOL_ERROR');const call=toolTimers.get(event.toolCallId);if(call)clearTimeout(call.timer);toolTimers.delete(event.toolCallId);if(call&&performance.now()>=call.deadline){problem??=new MillforgeError('TIMEOUT','native tool deadline expired');controller.abort();}
           const content=(event.result as {content?:{type:string;text?:string}[]}).content??[];const text=content.filter(c=>c.type==='text').map(c=>c.text??'').join('\n');
           emit('tool_end',{call_id:event.toolCallId,status:problem?.code==='TIMEOUT'?'timeout':event.isError?'failed':'completed',text,truncated:nativeTruncated(event.toolName,event.result)});pending.delete(event.toolCallId);
-          if(exposure&&event.toolName==='tool_search'&&!event.isError&&!problem){const names=exposure.loaded(event.result);if(names.length)emit('tools_exposed',{call_id:event.toolCallId,names,system_prompt_sha256:hash(session!.systemPrompt)});}
+          if(exposure&&event.toolName==='tool_search'&&!event.isError&&!problem){const names=exposure.loaded(event.result);if(names.length)emit('tools_exposed',{call_id:event.toolCallId,names});}
           // A call that was stopped has no comparable result.
           if(observer){const seen=observer.take(event.toolCallId);emit('tool_observation',{call_id:event.toolCallId,...(problem?{status:'failed',failures:null,flagged:false,code:'CANCELLED'}:seen)});}
         }
