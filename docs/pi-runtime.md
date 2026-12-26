@@ -105,9 +105,21 @@ version, start again with `facts`.
 `auth` and `optimize` commands also refuse when the default Pi files have changed.
 `inspect` does not need Pi and always works.
 
-`MILLFORGE_RUNTIME_TRIAL` is for the checker. It sends every model request to a
-loopback peer and accepts no real credentials. Runs made with it are recorded as
-`trial` and do not count as approval.
+A trial and an approval are different things:
+
+- A **trial** lets the checker exercise an installation before anyone has approved
+  it. `MILLFORGE_RUNTIME_TRIAL` names a loopback address. Every model request goes
+  there, and real credentials are refused. Its runs are recorded as `trial`. With
+  another Pi version, a trial still needs a recipe that matches the installation.
+  A recipe allows trials and nothing else. A `trial` record is not an approval.
+- An **approval** is the operator's decision. It exists only after `check` has
+  saved a report and `select` has recorded the reviewed recipe, that report and the
+  chosen capabilities in `selection.json`. Only then can the installation run
+  without a trial, with your endpoint and credentials. Its runs are recorded as
+  `approved`. A failed check cannot be selected.
+
+`check` saves a report either way. When the terminal check fails, the checker ends
+the TUI and everything it started, and reports a failure if a process may remain.
 
 The approval protects against accidental changes. A user who can write to the
 project can also replace its approval files.

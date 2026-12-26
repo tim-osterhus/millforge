@@ -16,7 +16,7 @@
  * This file names no Pi version and needs no package beyond the installation it checks.
  */
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn, spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, writeFileSync} from 'node:fs';
 import * as fs from 'node:fs/promises';
@@ -484,20 +484,44 @@ async function catalogProfile(host, peer, api, mode) {
   return {model, dir, document: json(path.join(dir, 'profile.json'))};
 }
 
+/** Whether a process group still has a member. macOS reports EPERM for one that only awaits reaping. */
+function groupExists(group) {
+  try { process.kill(-group, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
+}
+/** End one owned process group within a few seconds. Report whether it is gone. */
+async function endGroup(group, signals) {
+  for (const signal of signals) {
+    if (!groupExists(group)) return true;
+    try { process.kill(-group, signal); } catch { /* The next look decides. */ }
+    for (const end = Date.now() + 2000; Date.now() < end && groupExists(group);) await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  return !groupExists(group);
+}
+
 /** Drive the TUI in a real terminal: a reply, an interrupted reply, exit and restored settings. */
 async function terminalSession(host, peer, prepared) {
   const script = ['/usr/bin/script', '/bin/script'].find(file => existsSync(file));
   if (!script) throw new Unavailable('the script command is not installed');
   const quote = value => `'${value.replaceAll("'", "'\\''")}'`, note = name => quote(path.join(prepared.workspace, name));
-  const command = `cd ${quote(prepared.workspace)}; stty rows 32 cols 100; stty -g > ${note('before')}; ` +
+  const started = pid => `ps -o lstart= -p ${pid}`;
+  // `script` gives this shell its own session, so the shell's PID also names the process group of the TUI.
+  const command = `cd ${quote(prepared.workspace)}; { echo $$; ${started('$$')}; } > ${note('leader.new')}; mv ${note('leader.new')} ${note('leader')}; ` +
+    `stty rows 32 cols 100; stty -g > ${note('before')}; ` +
     `${quote(process.execPath)} ${quote(host.cli)} tui --profile ${quote(prepared.args[2])}; echo $? > ${note('exit')}; stty -g > ${note('after')}`;
   const args = process.platform === 'darwin' ? ['-q', '/dev/null', '/bin/sh', '-c', command] : ['-qefc', command, '/dev/null'];
   // Node's own pipe is a socket, which macOS `script` rejects as standard input. `cat` provides a plain one.
-  const child = spawn('/bin/sh', ['-c', 'cat | "$@"', 'sh', script, ...args], {cwd: host.root, env: host.env(peer.origin), detached: true, stdio: ['pipe', 'pipe', 'pipe']});
-  let screen = '';
+  const env = host.env(peer.origin), child = spawn('/bin/sh', ['-c', 'cat | "$@"', 'sh', script, ...args], {cwd: host.root, env, detached: true, stdio: ['pipe', 'pipe', 'pipe']});
+  const read = name => readFileSync(inWorkspace(prepared, name), 'utf8');
+  let screen = '', closed = false, failure;
   for (const stream of [child.stdout, child.stderr]) stream.on('data', data => { screen += data; });
   child.stdin.on('error', () => {}); // The session can end first. The checks below report that.
-  const done = new Promise(resolve => child.once('close', resolve));
+  for (const event of ['close', 'error']) child.once(event, () => { closed = true; });
+  /** The session's group, or nothing if it has ended and its number now belongs to another process. */
+  const session = () => {
+    if (!existsSync(inWorkspace(prepared, 'leader'))) return undefined;
+    const [pid, start] = read('leader').split('\n'), now = spawnSync('/bin/sh', ['-c', started(pid)], {env, encoding: 'utf8'}).stdout.trim();
+    return now && now !== start.trim() ? undefined : Number(pid);
+  };
   try {
     await until(() => screen.includes('in-memory session'), 'the TUI to start');
     child.stdin.write('hello\r');
@@ -509,10 +533,16 @@ async function terminalSession(host, peer, prepared) {
     child.stdin.write('/quit\r');
     await until(() => existsSync(inWorkspace(prepared, 'after')), 'the TUI to exit');
     child.stdin.end();
-    await done;
-  } catch (error) { throw new Error(`${error.message}: ${screen.replace(/[^\x20-\x7e]+/g, ' ').slice(-400)}`); }
-  finally { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* Every process has already exited. */ } }
-  const read = name => readFileSync(inWorkspace(prepared, name), 'utf8');
+    const group = session();
+    await until(() => !group || !groupExists(group), 'every process of the TUI to exit', 5000);
+  } catch (error) { failure = `${error.message}: ${screen.replace(/[^\x20-\x7e]+/g, ' ').slice(-400)}`; }
+  // End the session first, while `script` can still reap it. A TUI that ignores SIGHUP outlives its terminal.
+  const group = session(), ended = group === undefined || await endGroup(group, ['SIGTERM', 'SIGKILL']);
+  child.stdin.end();
+  await until(() => closed, 'the terminal to close', 2000).catch(() => {});
+  if (!closed) closed = await endGroup(child.pid, ['SIGKILL']);
+  if (!ended || !closed) failure = `processes of the terminal session may still run. ${failure ?? ''}`;
+  if (failure) throw new Error(failure);
   assert.equal(read('exit').trim(), '0');
   assert.equal(read('after'), read('before'), 'terminal settings were not restored');
   assert.equal(peer.requests.length, 2);
