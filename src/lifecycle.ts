@@ -12,6 +12,7 @@ import {contextBridgeProtocol} from './contracts-v6.js';
 import {portableProfile} from './contracts-v9.js';
 import {loadPythonAdmission} from './python-r1-host.js';
 import {type AdmittedMcp,admitMcp} from './mcp-binding.js';
+import {OwnedReviews} from './reviews.js';
 import {admitRuntime,runtimeNeed,type RuntimeAdmission} from './runtime-admission.js';
 import {groupExists,signalGroup} from './process-group.js';
 export interface ExternalTool extends Obj {name:string;path:string;sha256:string;size:number;stat:Obj}
@@ -75,14 +76,21 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   catch(error){if(python)await removePythonScratch(python.scratch);throw error;}
   const hardDeadline=started+limits.elapsed_seconds*1000;
   let cleanupDeadline=hardDeadline;
-  const servers=new Set<number>();
+  const servers=new Set<number>();let exited=false,reviewLeft=false;
+  const reviews=loaded.profile.schema==='millforge-profile/v8'&&loaded.profile.reviewer?new OwnedReviews({dir,profile:loaded.profile,limits,request,run:own=>runInvocation({...own,env:options.env})}):undefined;
   let reply:WorkerReply|undefined,failure:MillforgeError|undefined,requested=false,termTimer:NodeJS.Timeout|undefined,killTimer:NodeJS.Timeout|undefined;
-  const stop=():void=>{if(requested)return;requested=true;cleanupDeadline=Math.min(cleanupDeadline,performance.now()+5000);if(child.connected)child.send({cancel:true},()=>{});termTimer=setTimeout(()=>signalGroup(child.pid,'SIGTERM'),1500);killTimer=setTimeout(()=>signalGroup(child.pid,'SIGKILL'),3500);};
+  // The worker cannot close before a cancelled review has ended, so its last signal comes at least two seconds after that.
+  const kill=():void=>{
+    if(exited)return;
+    const wait=reviews?reviews.endedAt+2000-performance.now():0;
+    if(reviews?.running)void reviews.settled().then(kill);else if(wait>0)killTimer=setTimeout(kill,wait);else signalGroup(child.pid,'SIGKILL');
+  };
+  const stop=():void=>{if(requested)return;requested=true;cleanupDeadline=Math.min(cleanupDeadline,performance.now()+5000);if(child.connected)child.send({cancel:true},()=>{});reviews?.stop();termTimer=setTimeout(()=>signalGroup(child.pid,'SIGTERM'),1500);killTimer=setTimeout(kill,3500);};
   const signalStop=():void=>stop();process.on('SIGINT',signalStop);process.on('SIGTERM',signalStop);options.signal?.addEventListener('abort',signalStop,{once:true});if(options.signal?.aborted)stop();
   const outer=setTimeout(()=>{failure=new MillforgeError('TIMEOUT','outer invocation deadline expired');signalGroup(child.pid,'SIGKILL');},Math.max(1,hardDeadline-performance.now()));
   try{
     await new Promise<void>((resolve,reject)=>{
-      child.on('message',(message:unknown)=>{const m=message as {ready?:boolean;started?:number;gone?:number;credentialRequest?:boolean;reply?:WorkerReply;error?:{code:string;message?:string}};if(m.ready){const input:WorkerInput={dir,profileDir,request,tools,deadlineNs:(startedNs+BigInt((limits.elapsed_seconds-5)*1e9)).toString(),startedAt,runtime,...(credential===undefined?{}:{credential}),...(selectedAuthHome?{authHome:selectedAuthHome}:{}),...(python?{python}:{}),...(mcp?{mcp}:{})};child.send(input);}else if(m.credentialRequest){const selected=requested||credentialName===null?undefined:options.env[credentialName];child.send({credentialReply:true,...(selected===undefined?{}:{credential:selected})});}else if(m.started)servers.add(m.started);else if(m.gone)servers.delete(m.gone);else if(m.reply)reply=m.reply;else if(m.error){const code=choice(m.error.code,[...codes,...runtimeCodes]);failure=new MillforgeError(code,(runtimeCodes as readonly string[]).includes(code)&&m.error.message?m.error.message:'worker refused before capture');}});
+      child.on('message',(message:unknown)=>{const m=message as {ready?:boolean;started?:number;gone?:number;credentialRequest?:boolean;review?:{number:number;task:string};cancelReview?:boolean;reply?:WorkerReply;error?:{code:string;message?:string}};if(m.ready){const input:WorkerInput={dir,profileDir,request,tools,deadlineNs:(startedNs+BigInt((limits.elapsed_seconds-5)*1e9)).toString(),startedAt,runtime,...(credential===undefined?{}:{credential}),...(selectedAuthHome?{authHome:selectedAuthHome}:{}),...(python?{python}:{}),...(mcp?{mcp}:{})};child.send(input);}else if(m.credentialRequest){const selected=requested||credentialName===null?undefined:options.env[credentialName];child.send({credentialReply:true,...(selected===undefined?{}:{credential:selected})});}else if(m.review)void reviews?.start(m.review.number,m.review.task).then(value=>{if(child.connected)child.send({reviewReply:value},()=>{});},()=>signalGroup(child.pid,'SIGKILL'));else if(m.cancelReview)reviews?.cancel();else if(m.started)servers.add(m.started);else if(m.gone)servers.delete(m.gone);else if(m.reply){reply=m.reply;reviewLeft=!!reviews?.running;}else if(m.error){const code=choice(m.error.code,[...codes,...runtimeCodes]);failure=new MillforgeError(code,(runtimeCodes as readonly string[]).includes(code)&&m.error.message?m.error.message:'worker refused before capture');}});
       child.once('error',reject);child.once('exit',(code)=>{if(code!==0&&!failure)failure=new MillforgeError('CLOSURE_UNCERTAIN','worker exited without normal closure');resolve();});
     });
   }catch(error){
@@ -91,7 +99,7 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
       await removePythonScratch(python.scratch);
     }
     throw error;
-  }finally{clearTimeout(outer);if(termTimer)clearTimeout(termTimer);if(killTimer)clearTimeout(killTimer);process.off('SIGINT',signalStop);process.off('SIGTERM',signalStop);options.signal?.removeEventListener('abort',signalStop);}
+  }finally{exited=true;clearTimeout(outer);if(termTimer)clearTimeout(termTimer);if(killTimer)clearTimeout(killTimer);process.off('SIGINT',signalStop);process.off('SIGTERM',signalStop);options.signal?.removeEventListener('abort',signalStop);await reviews?.close();}
   let groupLeft=false;
   try{
     const pid=child.pid;
@@ -112,13 +120,17 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   if(python)await removePythonScratch(python.scratch);
   // A worker that replied has closed its MCP server and reported how that went. A lost worker could not.
   if(!reply&&!await endGroups([...servers]))failure=new MillforgeError('CLOSURE_UNCERTAIN','an MCP server process is still running');
+  // These runs have no complete account of a review. What it left is kept as it is.
+  if(reviews&&(reviews.unrecorded||reviews.uncertain&&!reply))failure=new MillforgeError('CLOSURE_UNCERTAIN','a review may still be running');
+  else if(reviewLeft)failure=new MillforgeError('CLOSURE_UNCERTAIN','a review was still running when its parent ended');
   if(!reply)throw failure??new MillforgeError(requested?'CANCELLED':'IO_ERROR','worker did not publish a closed candidate');
   if(failure||groupLeft)throw failure;if(requested&&reply.draft.status==='completed')throw new MillforgeError('CANCELLED','cancelled before publication cutoff');
   const draft=reply.draft;const closure:Closure={...draft.closure,worker:'closed'};draft.closure=closure;
   // All writers/processes are gone before final publication. Never adopt arbitrary paths from a scan.
   await fs.rm(path.join(dir,'pi'),{recursive:true,force:true});
   if(reply.spills.length===0)await fs.rmdir(path.join(dir,'tmp'));
-  draft.artifacts=await artifactManifest(dir,[...requiredArtifacts(loaded),...reply.spills]);
+  if(reviews&&!reviews.artifacts.length)await fs.rm(path.join(dir,'reviews'),{recursive:true,force:true});
+  draft.artifacts=await artifactManifest(dir,[...requiredArtifacts(loaded),...reply.spills,...reviews?.artifacts??[]]);
   draft.timing.ended_at=new Date().toISOString();draft.timing.elapsed_ms=performance.now()-started;
   return publishResult(dir,draft);
 }

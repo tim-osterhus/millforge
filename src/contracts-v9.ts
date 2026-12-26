@@ -6,12 +6,17 @@ import {
 import {
   type CaptureV8, type ProfileV7, requiredCapabilities, validateCaptureV8, validateProfileV7, validateResultV8, validateTraceV8,
 } from './contracts-v8.js';
+import {type ReviewerPolicy, reviewerProfile, validateReviewEvent, validateReviewer} from './contracts-review.js';
 
 /**
  * Every extension a profile can select. Each one is a reviewed factory with fixed options and exact registrations.
  * The capability name keeps it on the default SDK until it has offline checks for another one.
  */
 export const extensions = {
+  'millforge-reviewer/v1': {
+    capability: 'reviewer', field: 'reviewer', package: '@millrace-ai/millforge', factory: 'createReviewer',
+    tools: ['review'], handlers: [], commands: [], renderers: 0,
+  },
   'millforge-tool-observer/v1': {
     capability: 'tool-observer', field: 'tool_observer', package: '@millrace-ai/millforge', factory: 'createToolObserver',
     tools: [], handlers: ['tool_execution_end'], commands: [], renderers: 0,
@@ -47,6 +52,8 @@ export interface ProfileV8 extends Omit<ProfileV7, 'schema' | 'mode' | 'runtime'
   compaction?: CompactionPolicy;
   /** One read-only tool of one local stdio MCP server. */
   mcp?: McpSelection;
+  /** A separate read-only invocation that the model can ask to check something. */
+  reviewer?: ReviewerPolicy;
 }
 export interface McpSelection {
   /** A name that the machine-local binding file maps to an executable. */
@@ -102,7 +109,7 @@ export const environmentName = (value: unknown): string => pattern(value, /^[A-Z
 
 /** The v7 form with every native tool and no extension. The common checks and the provider binding use it. */
 export function portableProfile(profile: ProfileV8): ProfileV7 {
-  const {tool_search: _search, tool_observer: _observer, compaction: _compaction, mcp: _mcp, ...common} = profile;
+  const {tool_search: _search, tool_observer: _observer, compaction: _compaction, mcp: _mcp, reviewer: _reviewer, ...common} = profile;
   return {...common, schema: 'millforge-profile/v7', tools: [...profile.tools, ...deferredTools(profile)],
     runtime: {...profile.runtime, requires: requiredCapabilities(profile)}, capabilities: {extensions: [], packages: []}};
 }
@@ -147,7 +154,12 @@ export function validateProfileV8(value: unknown): ProfileV8 {
   // `requires` follows from the profile, so an author cannot understate it.
   const requires = sorted([...requiredCapabilities(profile), ...selected.map(id => extensions[id].capability)]);
   if (!same(object(p.runtime).requires, requires)) refuse('runtime.requires must list exactly what this profile uses');
-  validateProfileV7(portableProfile(profile));
+  const portable = validateProfileV7(portableProfile(profile));
+  if (p.reviewer !== undefined) {
+    const policy = validateReviewer(p.reviewer, own, profile.limits);
+    if (p.tool_search !== undefined || p.compaction !== undefined || p.mcp !== undefined) refuse('a reviewer can only be combined with the tool observer', 'UNSUPPORTED_CAPABILITY');
+    validateProfileV7(reviewerProfile(portable, policy, profile.limits));
+  }
   return profile;
 }
 
@@ -258,6 +270,7 @@ export function validateTraceV9(value: unknown, profile: ProfileV8, request: Req
     if (choice(status, ['connected', 'closed', 'failed']) === 'connected' ? reason !== null : !['EOF', 'PROTOCOL'].includes(String(reason))) refuse('invalid MCP connection record');
     common = 'output_partial'; payload = {text: ''};
   }
+  if (kind === 'review_start' || kind === 'review_end') { validateReviewEvent(kind, payload, profile.reviewer); common = 'output_partial'; payload = {text: ''}; }
   if (String(kind).startsWith('compaction_')) { common = 'output_partial'; payload = {text: ''}; }
   const checked = {...portableProfile(profile), tools: all};
   validateTraceV8({...envelope, kind: common!, payload, schema: 'millforge-trace/v8'}, checked, request, portableCapture(capture, profile));

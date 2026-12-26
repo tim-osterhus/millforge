@@ -14,6 +14,8 @@ import {dirname,join} from 'node:path';
 export interface BindingOptions {
   /** A portable profile arrives in its ordinary v2 form. */
   profile:Exclude<Profile,ProfileV7|ProfileV8>;limits:Limits;signal:AbortSignal;deadline:number;
+  /** Requests of the run that other invocations have used. They count against the same limit. */
+  chargedRequests?:()=>number;
   onTrace:(kind:string,payload:Obj)=>void;onPartial?:(text:string)=>void;
   credential?:string;fetch?:typeof globalThis.fetch;authHome?:string;profileDigest?:string;getCredential?:()=>Promise<string|undefined>;
   queryRootAllowed?:()=>boolean;
@@ -464,7 +466,7 @@ async function createSuccessorBinding(options:BindingOptions&{profile:ProfileV2|
         check();identity(m);
         // Measure the whole native representation privately; never trim opaque continuation to fit.
         if(bytes(JSON.stringify(context))>limits.context_bytes)fail('CONTEXT_LIMIT','native context representation exceeds byte ceiling');
-        if(active||(query?query.active||query.rootBlocked||options.queryRootAllowed?.()===false||query.ordinal>limits.model_requests:attempts>=limits.model_requests))fail('LIMIT_EXHAUSTED','model request admission refused');
+        if(active||(query?query.active||query.rootBlocked||options.queryRootAllowed?.()===false||query.ordinal>limits.model_requests:attempts+(options.chargedRequests?.()??0)>=limits.model_requests))fail('LIMIT_EXHAUSTED','model request admission refused');
         active=true;returned=false;
         if(query){
           // Trace admission precedes the new attempt. A refused trace write admits no request.

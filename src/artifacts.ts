@@ -4,11 +4,17 @@ import * as path from 'node:path';
 import {openSync,writeSync,closeSync} from 'node:fs';
 import {type Artifact,type Capture,type Json,type Obj,type Profile,type Request,type Result,type Trace,bytes,canonical,currentRuntimeGuards,object,parseJson,refuse,relative,tightenLimits,validateCapture,validateRequest,validateResult,validateTrace} from './contracts.js';
 import {decimalBytes,queryDiagnostic,requestQuery} from './contracts-v7.js';
-import {type Advisories,reconcileCompactions,reconcileConnections,reconcileExposure,reconcileObservations} from './contracts-v9.js';
+import {type Advisories,type ProfileV8,reconcileCompactions,reconcileConnections,reconcileExposure,reconcileObservations} from './contracts-v9.js';
+import {type SavedReview,checkAnswer,reconcileReviews} from './contracts-review.js';
+import {reviewInputs} from './reviews.js';
 import {type LoadedProfile,atomicNew,checkedPath,hash,loadProfile,regularFile,writeExclusive} from './profile.js';
 // Worst-case six-byte JSON escaping plus bounded lists/metadata fits 32 MiB.
 const MAX_RECORD_BYTES=32*1024*1024;
-function artifactReadLimit(rel:string,b?:Boundary):number{if(rel==='profile/profile.json'||rel.startsWith('profile/'))return 4194304;if(b?.capture.runtime_guards){if(rel==='trace.jsonl')return b.capture.limits.trace_bytes;if(rel==='request.json'||rel==='capture.json')return Number(b.capture.runtime_guards.encoded_record_bytes);return b.capture.limits.tool_output_bytes;}if(rel==='request.json'||rel==='capture.json')return MAX_RECORD_BYTES;if(rel==='trace.jsonl')return 8388608;return 262144;}
+/** A file of a saved review, which has the same layout as any other run. */
+const reviewFile=/^reviews\/[1-9]\d*\/(.+)$/;
+function artifactReadLimit(rel:string,b?:Boundary):number{
+  const review=reviewFile.exec(rel);if(review&&b?.capture.schema==='millforge-capture/v9')return review[1]==='result.json'?Number(b.capture.runtime_guards!.encoded_record_bytes):artifactReadLimit(review[1]!,b);
+  if(rel==='profile/profile.json'||rel.startsWith('profile/'))return 4194304;if(b?.capture.runtime_guards){if(rel==='trace.jsonl')return b.capture.limits.trace_bytes;if(rel==='request.json'||rel==='capture.json')return Number(b.capture.runtime_guards.encoded_record_bytes);return b.capture.limits.tool_output_bytes;}if(rel==='request.json'||rel==='capture.json')return MAX_RECORD_BYTES;if(rel==='trace.jsonl')return 8388608;return 262144;}
 export interface Boundary {profile:LoadedProfile;request:Request;capture:Capture}
 export interface PreparedRun {dir:string;profile:LoadedProfile;request:Request}
 /** Create the exclusive owned tree before any Pi import. No existing tree is adopted. */
@@ -94,11 +100,11 @@ export async function artifactManifest(dir:string,ownedPaths:string[]):Promise<A
   const b=await boundary(dir);const result:Artifact[]=[];for(const rel of [...ownedPaths].sort()){relative(rel);if(rel==='result.json'||result.some(a=>a.path===rel))refuse('invalid owned artifact declaration');const data=await regularFile(await checkedPath(dir,rel),artifactReadLimit(rel,b));result.push({path:rel,size:data.length,sha256:hash(data),media_type:b.capture.schema==='millforge-capture/v4'&&/^tmp\/pi-codemode-.*\.(png|jpg|gif|webp)$/.test(rel)?'application/octet-stream':rel.endsWith('.json')?'application/json':rel.endsWith('.jsonl')?'application/x-ndjson':'text/plain'});}return result;
 }
 export function requiredArtifacts(loaded:LoadedProfile):string[]{return ['capture.json','request.json','trace.jsonl','profile/profile.json',...loaded.resources.map(r=>'profile/'+r.path)].sort();}
-async function validateSaved(dir:string,b:Boundary,result:Result):Promise<Trace[]>{
+async function validateSaved(dir:string,b:Boundary,result:Result):Promise<{trace:Trace[];reviews:ReviewSummary[]}>{
   const v7=b.capture.schema==='millforge-capture/v7';
   const v6=v7||b.capture.schema==='millforge-capture/v6';
   const python=v6||b.capture.schema==='millforge-capture/v5';
-  const declared=new Set(result.artifacts.map(a=>a.path));const required=new Set(requiredArtifacts(b.profile));const spillBytes=result.artifacts.filter(a=>!required.has(a.path)).reduce((sum,a)=>sum+a.size,0);if(spillBytes>b.capture.limits.tool_output_bytes)refuse('retained tool artifacts exceed output limit');for(const rel of required)if(!declared.has(rel))refuse('missing required artifact declaration');
+  const declared=new Set(result.artifacts.map(a=>a.path));const required=new Set(requiredArtifacts(b.profile));const extended=b.profile.profile.schema==='millforge-profile/v8'?b.profile.profile:undefined;const spillBytes=result.artifacts.filter(a=>!required.has(a.path)&&!(extended?.reviewer&&reviewFile.test(a.path))).reduce((sum,a)=>sum+a.size,0);if(spillBytes>b.capture.limits.tool_output_bytes)refuse('retained tool artifacts exceed output limit');for(const rel of required)if(!declared.has(rel))refuse('missing required artifact declaration');
   if(python&&declared.size!==required.size)refuse('Python runs cannot adopt additional artifacts');
   const allowedDirs=new Set<string>();for(const rel of declared){let parent=path.posix.dirname(rel);while(parent!=='.'){allowedDirs.add(parent);parent=path.posix.dirname(parent);}}
   const visit=async(root:string,rel=''):Promise<void>=>{for(const name of await fs.readdir(root)){const child=rel?rel+'/'+name:name;const file=path.join(root,name);const st=await fs.lstat(file);if(st.isSymbolicLink())refuse('saved symlink refused');if(st.isDirectory()){if(!allowedDirs.has(child))refuse('unowned saved directory');await visit(file,child);}else if(!st.isFile()||(child!=='result.json'&&!declared.has(child)))refuse('unowned or partial saved record');}};
@@ -160,7 +166,31 @@ async function validateSaved(dir:string,b:Boundary,result:Result):Promise<Trace[
   if(result.status==='completed'&&(activeModel!==null||activeTool!==null||v4&&(children.size>0||unclosedJoin)||unsettledPython||lastStop!=='normal'||models<1))refuse('completed trace has unsettled work or invalid finish');
   if(profile.schema==='millforge-profile/v8'){reconcileExposure(trace,profile,hash(b.capture.system_prompt));reconcileObservations(trace,profile);reconcileCompactions(trace,profile,b.capture.limits.model_requests);reconcileConnections(trace,profile);}
   if(v7)reconcileQueryTrace(trace,b.capture,result,partialBytes);
-  const outputBytes=result.output===null?0:bytes(typeof result.output==='string'?result.output:canonical(result.output));if(outputBytes>Number(result.counts.output_bytes))refuse('output byte count is too small');return trace;
+  const outputBytes=result.output===null?0:bytes(typeof result.output==='string'?result.output:canonical(result.output));if(outputBytes>Number(result.counts.output_bytes))refuse('output byte count is too small');
+  return {trace,reviews:extended?await checkReviews(dir,extended,b,result,trace):[]};
+}
+/** One review in the output of `inspect`. Its usage is in its own records, and unknown when it saved none. */
+export interface ReviewSummary {review:number;request_id:string;status:string;code:string|null;model_requests:number;tool_calls:number;usage:Json}
+/** Check each saved review as a run of its own, and that it is the review the parent asked for and answered from. */
+async function checkReviews(dir:string,profile:ProfileV8,b:Boundary,result:Result,trace:Trace[]):Promise<ReviewSummary[]>{
+  const files:string[]=[],summaries:ReviewSummary[]=[],{limits}=b.capture;
+  for(const saved of reconcileReviews(trace,profile.reviewer,limits)){
+    const {digest,request}=reviewInputs(profile,limits,b.request,saved.review,saved.task),rel=`reviews/${saved.review}`,own=path.join(dir,rel);let output:string|null=null,usage:Json=null;
+    if(saved.profile_digest!==digest)refuse('a review ran with another profile');
+    if(saved.result_sha256!==null){
+      if(!result.artifacts.some(item=>item.path===rel+'/result.json'))refuse('saved reviews differ from the trace');
+      if(hash(await regularFile(await checkedPath(dir,rel+'/result.json'),MAX_RECORD_BYTES))!==saved.result_sha256)refuse('a review result differs from the trace');
+      const {result:found,capture}=await inspectRun(own);
+      if(canonical(parseJson(await regularFile(path.join(own,'request.json'),MAX_RECORD_BYTES)))!==canonical(request as unknown as Obj)||capture.profile_digest!==digest||
+        canonical(object(capture.runtime).pi!)!==canonical(object(b.capture.runtime).pi!))refuse('a review ran with another request');
+      if(found.status!==saved.status||(found.diagnostic?.code??null)!==saved.code||found.counts.model_requests!==saved.charged.model_requests||found.counts.tool_calls!==saved.charged.tool_calls)refuse('a review ended in another way than the trace');
+      output=found.output as string|null;usage=found.counts.usage??null;files.push(...found.artifacts.map(item=>`${rel}/${item.path}`),rel+'/result.json');
+    }
+    checkAnswer(saved,output,profile.reviewer!,{status:result.status,code:result.diagnostic?.code??null});
+    summaries.push({review:saved.review,request_id:request.request_id,status:saved.status,code:saved.code,...saved.charged,usage});
+  }
+  if(canonical(files.sort())!==canonical(result.artifacts.map(item=>item.path).filter(file=>file.startsWith('reviews/')).sort()))refuse('saved reviews differ from the trace');
+  return summaries;
 }
 /** Replay v7-only facts after validating each record and the common root/tool lifecycle. */
 function reconcileQueryTrace(trace: Trace[], capture: Capture, result: Result, partialBytes: number): void {
@@ -322,9 +352,9 @@ export async function publishResult(dir:string,value:unknown):Promise<Result>{
   const b=await boundary(dir);const result=validateResult(value,b.profile.profile,b.request,b.capture);await validateSaved(dir,b,result);const encoded=JSON.stringify(result)+'\n';if(b.capture.runtime_guards&&bytes(encoded)>Number(b.capture.runtime_guards.encoded_record_bytes))refuse('encoded result exceeds host guard','OUTPUT_LIMIT');await atomicNew(path.join(dir,'result.json'),encoded);return result;
 }
 /** Inspect only saved owned bytes. It never relaunches, probes or repairs a run. */
-export async function inspectRun(dir:string):Promise<{result:Result;capture:Capture;trace_records:number;advisories?:Advisories}>{
+export async function inspectRun(dir:string):Promise<{result:Result;capture:Capture;trace_records:number;advisories?:Advisories;reviews?:ReviewSummary[]}>{
   const b=await boundary(dir);const limit=b.capture.schema==='millforge-capture/v5'||b.capture.schema==='millforge-capture/v6'||b.capture.schema==='millforge-capture/v7'?Number(b.capture.runtime_guards!.encoded_record_bytes):MAX_RECORD_BYTES;
-  const result=validateResult(parseJson(await regularFile(await checkedPath(dir,'result.json'),limit)),b.profile.profile,b.request,b.capture);const trace=await validateSaved(dir,b,result);
+  const result=validateResult(parseJson(await regularFile(await checkedPath(dir,'result.json'),limit)),b.profile.profile,b.request,b.capture);const {trace,reviews}=await validateSaved(dir,b,result);
   const profile=b.profile.profile,advisories=profile.schema==='millforge-profile/v8'?reconcileObservations(trace,profile):undefined;
-  return {result,capture:b.capture,trace_records:trace.length,...(advisories?{advisories}:{})};
+  return {result,capture:b.capture,trace_records:trace.length,...(advisories?{advisories}:{}),...(profile.schema==='millforge-profile/v8'&&profile.reviewer?{reviews}:{})};
 }

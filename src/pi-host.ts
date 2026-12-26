@@ -17,6 +17,8 @@ import {ToolExposure,deferredDefinitions,extensionCapture,loadExtensions} from '
 import {createToolObserver} from './tool-observer.js';
 import {createCompactionGuard,piReserve} from './compaction.js';
 import {McpHost} from './mcp-host.js';
+import {type ReviewLauncher,Reviewer} from './reviews.js';
+import type {ReviewReply} from './contracts-review.js';
 import {ordinaryProfile} from './contracts-v8.js';
 import {groupExists,signalGroup} from './process-group.js';
 import {CodemodeGuard,assertCodemodeRoots,codemodeDeclarations,materializeCodemode} from './codemode-host.js';
@@ -74,7 +76,7 @@ export function memoryCredentials():CredentialStore{
 async function temporaryFiles(root:string):Promise<string[]>{
   const result:string[]=[];for(const name of await fs.readdir(root)){const file=path.join(root,name),st=await fs.lstat(file);if(!st.isFile()||st.isSymbolicLink())refuse('unowned temporary entry','CLOSURE_UNCERTAIN');result.push('tmp/'+name);}return result.sort();
 }
-export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCredential?:()=>Promise<string|undefined>,onProcess?:(pid:number,gone?:boolean)=>void):Promise<WorkerReply>{
+export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCredential?:()=>Promise<string|undefined>,onProcess?:(pid:number,gone?:boolean)=>void,launcher?:ReviewLauncher):Promise<WorkerReply>{
   recheckRuntime(input.runtime);
   const started=performance.now(),deadline=started+Number(BigInt(input.deadlineNs)-process.hrtime.bigint())/1e6,loaded=await loadProfile(input.profileDir),limits=tightenLimits(loaded.profile,input.request.limits);
   const query=loaded.profile.schema==='millforge-profile/v6';
@@ -144,9 +146,11 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     try{
       for(const call of toolTimers.values())clearTimeout(call.timer);
       toolTimers.clear();
-      const closingServer=session&&mcp?.close(session);
-      if(session){idle=false;await Promise.race([session.abort().then(()=>session!.waitForIdle()).then(()=>{idle=true;}),delay(1500)]);}
+      const closingServer=session&&mcp?.close(session),closingReview=reviewer?.close();
+      // The session can only become idle after a cancelled review has ended.
+      if(session){idle=false;await Promise.race([session.abort().then(()=>session!.waitForIdle()).then(()=>{idle=true;}),Promise.resolve(closingReview).then(()=>delay(1500))]);}
       if(closingServer)toolClosed=await closingServer;
+      if(closingReview)toolClosed=await closingReview&&toolClosed;
       session?.dispose();
       if(processes)toolClosed=await processes.close()&&toolClosed;
     }finally{
@@ -157,7 +161,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
   let binding:Awaited<ReturnType<typeof createBinding>>|undefined;
   const redact=(value:Json):Json=>{if(typeof value==='string'){for(const secret of [binding?.oauthLease?.credential.access,binding?.oauthLease?.credential.refresh,input.credential].filter((x):x is string=>!!x).sort((a,b)=>b.length-a.length))value=value.split(secret).join('[redacted]');return value;}return Array.isArray(value)?value.map(redact):value!==null&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,v])=>[key,redact(v)])):value;};
   const observer=extended?.tool_observer?createToolObserver({threshold:extended.tool_observer.repeated_failures,signal:controller.signal,redact:text=>redact(text) as string}):undefined;
-  const emit=(kind:string,payload:Obj):void=>{payload=redact(payload) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');if(problem&&!['model_end','tool_end','tool_observation','compaction_end',...(codemode?['nested_join']:[])].includes(kind))throw problem;if(kind==='tool_end'){const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');toolBytes+=size;processes?.retainText(toolBytes);}if(kind==='output_partial'){const size=bytes(String(payload.text));if(outputBytes+size>limits.output_bytes)refuse('assistant output exceeds ceiling','OUTPUT_LIMIT');outputBytes+=size;compaction?.text(String(payload.text));}trace.append(kind,payload);};
+  const emit=(kind:string,payload:Obj,reserve=0):void=>{payload=redact(payload) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');if(problem&&!['model_end','tool_end','tool_observation','compaction_end','review_end',...(codemode?['nested_join']:[])].includes(kind))throw problem;if(kind==='tool_end'){const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');toolBytes+=size;processes?.retainText(toolBytes);}if(kind==='output_partial'){const size=bytes(String(payload.text));if(outputBytes+size>limits.output_bytes)refuse('assistant output exceeds ceiling','OUTPUT_LIMIT');outputBytes+=size;compaction?.text(String(payload.text));}trace.append(kind,payload,reserve);};
   const plainTask=[...input.request.context,input.request.task].join('\n\n');
   const compaction=extended?.compaction?createCompactionGuard({policy:extended.compaction,task:plainTask,remaining:()=>limits.model_requests-(trace?.modelStarts??0),emit,
     fail:error=>{problem??=publicError(error);controller.abort();}}):undefined;
@@ -165,6 +169,9 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
   if(extended?.mcp&&!input.mcp)refuse('the MCP binding was not admitted','UNSUPPORTED_CAPABILITY');
   const mcp=extended?.mcp?new McpHost({selection:extended.mcp,server:input.mcp!,home:path.join(input.dir,'pi','mcp'),callSeconds:limits.tool_timeout_seconds,signal:controller.signal,fail:stopRun,started:pid=>onProcess?.(pid),gone:pid=>onProcess?.(pid,true),
     emit:(kind,payload)=>{if(problem)return;try{emit(kind,payload);}catch(error){stopRun(publicError(error));}}}):undefined;
+  if(extended?.reviewer&&!launcher)refuse('this worker cannot start a review','UNSUPPORTED_CAPABILITY');
+  const reviewer=extended?.reviewer?new Reviewer({profile:extended,limits,request:input.request,signal:controller.signal,launcher:launcher!,emit,redact,fail:stopRun,
+    started:()=>({model_requests:trace?.modelStarts??0,tool_calls:tools}),timeLeft:()=>deadline-performance.now()}):undefined;
   const emitEnd=(payload:Obj,join?:Obj):void=>{
     payload=redact(payload) as Obj;if(join)join=redact(join) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');
     const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');
@@ -314,7 +321,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     }catch(error){problem??=publicError(error);controller.abort();throw problem;}
   };
   try{
-    binding=await createBinding({profile:portable?ordinaryProfile(portable):loaded.profile as Exclude<Profile,ProfileV7|ProfileV8>,...(exposure?{onTools:(names:string[])=>{if(!compaction?.active())exposure.request(names);else if(names.length)refuse('a summary request declares tools','INCOMPATIBLE_ROUTE');}}:{}),sourceCommit:evidence.pi.source_commit,...(evidence.trial_origin?{fetch:trialFetch(evidence.trial_origin)}:{}),limits,signal:controller.signal,deadline,onTrace:emit,profileDigest:loaded.digest,...(query?{queryRootAllowed:()=>{observeStop();return !problem&&pending.size===0;}}:{}),...(pythonObserver?{pythonObserver}:{}),...(getCredential?{getCredential:async()=>{const value=await getCredential();if(value===undefined)delete input.credential;else input.credential=value;return value;}}:{}),...(input.authHome?{authHome:input.authHome}:{}),...(input.credential===undefined?{}:{credential:input.credential})});
+    binding=await createBinding({profile:portable?ordinaryProfile(portable):loaded.profile as Exclude<Profile,ProfileV7|ProfileV8>,...(exposure?{onTools:(names:string[])=>{if(!compaction?.active())exposure.request(names);else if(names.length)refuse('a summary request declares tools','INCOMPATIBLE_ROUTE');}}:{}),sourceCommit:evidence.pi.source_commit,...(evidence.trial_origin?{fetch:trialFetch(evidence.trial_origin)}:{}),limits,...(reviewer?{chargedRequests:()=>reviewer.used.model_requests}:{}),signal:controller.signal,deadline,onTrace:emit,profileDigest:loaded.digest,...(query?{queryRootAllowed:()=>{observeStop();return !problem&&pending.size===0;}}:{}),...(pythonObserver?{pythonObserver}:{}),...(getCredential?{getCredential:async()=>{const value=await getCredential();if(value===undefined)delete input.credential;else input.credential=value;return value;}}:{}),...(input.authHome?{authHome:input.authHome}:{}),...(input.credential===undefined?{}:{credential:input.credential})});
     if(successor)run=await publishPreparedInputs(run);
     let prompt=loaded.profile.instructions,schemas:{name:string;sha256:string}[]=[],names:string[]=[];
     if(loaded.profile.mode==='agent'){
@@ -332,6 +339,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
       }
       if(extended){
         const factories=new Map<ExtensionId,ExtensionFactory>();
+        if(reviewer)factories.set('millforge-reviewer/v1',reviewer.factory);
         if(observer)factories.set('millforge-tool-observer/v1',observer.factory);
         if(compaction)factories.set('pi-compaction/v1',compaction.factory);
         if(mcp){await fs.mkdir(path.join(input.dir,'pi','mcp'),{mode:0o700});factories.set('pi-mcp-stdio/v1',mcp.extension(pi));}
@@ -377,7 +385,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
           return;
         }
         if(event.type==='tool_execution_start'){
-          if(pending.size||seen.has(event.toolCallId))refuse('duplicate or parallel tool identity','TOOL_ERROR');if(tools>=limits.tool_calls)refuse('tool call ceiling reached','LIMIT_EXHAUSTED');if(exposure&&!exposure.known(event.toolName))refuse('the model called a tool outside the profile','TOOL_ERROR');
+          if(pending.size||seen.has(event.toolCallId))refuse('duplicate or parallel tool identity','TOOL_ERROR');if(tools+(reviewer?.used.tool_calls??0)>=limits.tool_calls)refuse('tool call ceiling reached','LIMIT_EXHAUSTED');if(exposure&&!exposure.known(event.toolName))refuse('the model called a tool outside the profile','TOOL_ERROR');
           emit('tool_start',{call_id:event.toolCallId,name:event.toolName,arguments:object(event.args)});seen.add(event.toolCallId);pending.add(event.toolCallId);tools++;const callId=event.toolCallId,callDeadline=Math.min(deadline,performance.now()+limits.tool_timeout_seconds*1000);toolTimers.set(callId,{deadline:callDeadline,timer:setTimeout(()=>{if(pending.has(callId)){problem??=new MillforgeError('TIMEOUT','native tool deadline expired');controller.abort();}},Math.max(1,callDeadline-performance.now()))});
         }
         if(event.type==='tool_execution_end'){
@@ -427,6 +435,6 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
   return {draft,spills};
 }
 if(process.env.MILLFORGE_WORKER==='1'&&process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
-  const abort=new AbortController();let running=false,credentialReply:((value:string|undefined)=>void)|undefined;process.on('SIGTERM',()=>abort.abort());process.on('SIGINT',()=>abort.abort());
-  process.on('message',(value:WorkerInput|{cancel:true}|{credentialReply:true;credential?:string})=>{if('cancel'in value){abort.abort();return;}if('credentialReply'in value){credentialReply?.(value.credential);credentialReply=undefined;return;}if(running)return;running=true;void executeWorker(value,abort.signal,()=>new Promise(resolve=>{credentialReply=resolve;process.send?.({credentialRequest:true});}),(pid,gone)=>process.send?.(gone?{gone:pid}:{started:pid})).then(reply=>{process.send?.({reply},undefined,{},()=>{process.exit(0);});},error=>{const {code,message}=publicError(error);process.send?.({error:{code,message}},undefined,{},()=>{process.exit(2);});});});process.send?.({ready:true});
+  const abort=new AbortController();let running=false,credentialReply:((value:string|undefined)=>void)|undefined,reviewReply:((value:ReviewReply)=>void)|undefined;process.on('SIGTERM',()=>abort.abort());process.on('SIGINT',()=>abort.abort());
+  process.on('message',(value:WorkerInput|{cancel:true}|{credentialReply:true;credential?:string}|{reviewReply:ReviewReply})=>{if('cancel'in value){abort.abort();return;}if('credentialReply'in value){credentialReply?.(value.credential);credentialReply=undefined;return;}if('reviewReply'in value){reviewReply?.(value.reviewReply);reviewReply=undefined;return;}if(running)return;running=true;void executeWorker(value,abort.signal,()=>new Promise(resolve=>{credentialReply=resolve;process.send?.({credentialRequest:true});}),(pid,gone)=>process.send?.(gone?{gone:pid}:{started:pid}),{start:(number,task)=>new Promise(resolve=>{reviewReply=resolve;process.send?.({review:{number,task}});}),cancel:()=>{process.send?.({cancelReview:true});}}).then(reply=>{process.send?.({reply},undefined,{},()=>{process.exit(0);});},error=>{const {code,message}=publicError(error);process.send?.({error:{code,message}},undefined,{},()=>{process.exit(2);});});});process.send?.({ready:true});
 }

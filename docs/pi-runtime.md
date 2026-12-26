@@ -279,6 +279,7 @@ directory or project for others.
 
 | Extension | Field | Capability | What it adds |
 | --- | --- | --- | --- |
+| `millforge-reviewer/v1` | `reviewer` | `reviewer` | Lets the model ask a separate read-only run to check something. |
 | `millforge-tool-observer/v1` | `tool_observer` | `tool-observer` | Records when tool calls keep failing in the same way. |
 | `pi-compaction/v1` | `compaction` | `compaction` | Lets Pi summarize older messages when the context fills up. |
 | `pi-mcp-stdio/v1` | `mcp` | `mcp-stdio` | Adds one read-only tool of one local MCP server. |
@@ -458,14 +459,67 @@ group if they are still there after half a second, and reports `CLOSURE_UNCERTAI
 if they stay. It does the same if its own worker process is lost. A process that the
 server moves to another group is not followed.
 
-The capture has the server's name and version, the names of its tools and the pinned
-digests. It has a digest in place of the arguments. The trace has `mcp_connection`
+The capture has the server's name and version, the names of its tools, and the full
+local paths and digests of the pinned program and files. It has a digest in place of
+the arguments. The trace has `mcp_connection`
 when a connection ends early, and for each later start, whether it worked or failed.
 `inspect` checks the order. It cannot notice that the last or all of these records
 were removed.
 
 MCP can be combined with the observer and compaction, but not with tool search.
 HTTP servers, sign-in, resources and prompts are not supported.
+
+### Reviewer
+
+```json
+"tools": ["read", "grep", "edit"],
+"capabilities": {"extensions": ["millforge-reviewer/v1"], "packages": []},
+"reviewer": {
+  "instructions": "Check the named files against the rules. Name each problem and its file.",
+  "tools": ["read", "grep"],
+  "reviews": 2,
+  "limits": {"model_requests": 6, "tool_calls": 10, "elapsed_seconds": 120, "result_bytes": 8000}
+}
+```
+
+The model gets one more tool, `review`, with a `task` text. Each call starts a
+separate run in the same workspace, waits for it and returns its answer. The reviewer
+uses the same model, route and key. It sees its own instructions and the task, and
+nothing else: not the conversation, the profile's instructions or its assets.
+
+- `tools` can name `read`, `grep`, `find` and `ls`, and only those that are also in the
+  profile's `tools`. Like the same tools in the parent, they can read outside the
+  workspace. A reviewer has no extensions, so it cannot start another review.
+- `reviews` is the most reviews in one run, 1 to 4. They run one at a time.
+- `model_requests` and `tool_calls` are reserved from the run's own limits before a
+  review starts, and one model request is always kept for the answer. Afterwards only
+  what the review used is counted. If a review saved no records, the whole
+  reservation is counted. The byte limits apply to each review separately, with the
+  same values as the run.
+- `elapsed_seconds` includes starting the reviewer, which takes some seconds, and
+  five seconds for its cleanup. It must be at least five seconds less than
+  `tool_timeout_seconds`.
+
+If the budget or the time does not allow a review, the call fails with the reason and
+nothing is started. It also fails if the task has more than 8,000 bytes, or if the
+review fails, runs out of its limits or answers with more than `result_bytes`. The
+model can go on in each of these cases. If Millforge cannot confirm that a review's
+processes have ended, the run ends with `CLOSURE_UNCERTAIN`. Cancelling the run also
+cancels the review, and the run closes only after the review has ended.
+
+Each review has its own complete records in `reviews/1`, `reviews/2` and so on, which
+`inspect` also reads as runs of their own. The parent's trace has `review_start` with
+the reservation and `review_end` with the outcome, the digest of the result and the
+charge. `inspect` checks all of them together and lists the reviews with their
+requests, tool calls and token usage. `counts` in the parent's result covers only the
+parent's own work, so add the two for the total. Usage is `null` when it is unknown.
+
+In a scripted task with a known mistake in a file, the run with a reviewer found it
+and the run without one did not. It cost five model requests instead of one. The
+script decided both outcomes, so this shows that the parts work together, not that a
+real model reviews well. No real model has been tested.
+
+A reviewer can be combined with the observer only.
 
 ### Adding another extension
 
@@ -476,6 +530,8 @@ tools and handlers it may register:
 - **Tool search** uses Pi's factory and one new kind of evidence, the exposed tools.
 - **The tool observer** is Millforge's own factory with one handler and no tools.
 - **Compaction** turns on Pi's own setting, with a Millforge factory that guards it.
+- **The reviewer** is Millforge's own factory with one tool. The process that started
+  the run also starts each review, as an ordinary run of its own.
 - **MCP** uses Pi's factory with Millforge's own transport, which starts the server
   and checks each message. The profile has the portable part of the selection, and a
   binding file has the part that belongs to one machine.
