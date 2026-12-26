@@ -25,7 +25,7 @@ lines.on('line', line => {
   note({method, params});
   const wrong = `unknown method ${method}`;
   if (method === 'initialize') {
-    if (fault.silent) return;
+    if (fault.silent || fault.silentAfterRestart && earlier) return;
     const answer = () => { if (fault.garbage) process.stdout.write('not json\n'); else send({id, result: {protocolVersion: params.protocolVersion, capabilities: fault.noTools ? {} : {tools: {listChanged: true}, resources: {}}, serverInfo: {name: fault.nameFrom ? process.env[fault.nameFrom] : 'parts', version: '1.0.0'}, instructions: 'SERVER INSTRUCTIONS'}}); };
     if (fault.slow) setTimeout(answer, fault.slow); else answer();
     send({id: 'roots', method: 'roots/list'});

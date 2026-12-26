@@ -15,7 +15,7 @@ it('reports a server that is still there, and does not start another one beside 
   const root = await temporary(roots), failures: string[] = [], started: number[] = [], script = path.join(root, 'server.mjs');
   await fs.writeFile(script, 'process.stdin.resume();');
   const host = new McpHost({selection: {server: 'parts', tool: 'lookup_part', tool_sha256: '0'.repeat(64), result_bytes: 1}, server: {sha256: '', command: {path: process.execPath, sha256: ''}, args: [script], files: [], environment: {}},
-    home: root, callSeconds: 5, signal: new AbortController().signal, emit: () => {}, fail: error => failures.push(error.code), started: pid => started.push(pid)});
+    home: root, callSeconds: 5, signal: new AbortController().signal, emit: () => {}, fail: error => failures.push(error.code), started: pid => started.push(pid), gone: () => failures.push('gone')});
   vi.spyOn(host, 'admit').mockResolvedValueOnce();
   let options: McpExtensionOptions = {};
   host.extension({createMcpExtension: (value: McpExtensionOptions) => { options = value; }} as never);

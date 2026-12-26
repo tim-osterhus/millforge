@@ -32,6 +32,8 @@ export interface McpHostOptions {
   fail: (error: MillforgeError) => void;
   /** Report the process group of a started server, so that it can also be ended if this process is lost. */
   started: (pid: number) => void;
+  /** Report that a started group is gone, so that its number is not signalled later. */
+  gone: (pid: number) => void;
 }
 
 /** One start of the server, as the transport that Pi's MCP client uses. */
@@ -97,9 +99,10 @@ class Connection implements Transport {
       this.over = true;
       const child = this.child, pid = child?.pid;
       if (!child || pid === undefined) return true;
+      const absent = (): boolean => { if (groupExists(pid)) return false; this.host.options.gone(pid); return true; };
       const gone = async (ms: number): Promise<boolean> => {
-        for (const until = performance.now() + ms; performance.now() < until; await delay(10)) if (!groupExists(pid)) return true;
-        return !groupExists(pid);
+        for (const until = performance.now() + ms; performance.now() < until; await delay(10)) if (absent()) return true;
+        return absent();
       };
       child.stdin!.end();
       if (await gone(graceMs)) return true;
@@ -197,6 +200,12 @@ export class McpHost {
   /** Applied to what the server returns, so that a selected variable reaches neither the model nor a record through it. */
   redact(text: string): string { return this.secrets.reduce((value, secret) => value.split(secret).join('[redacted]'), text); }
 
+  /** Whether a selected variable is in a value, also in a property name or a number. */
+  private reveals(value: unknown): boolean {
+    if (typeof value !== 'object' || value === null) return this.redact(String(value)) !== String(value);
+    return Object.entries(value).some(([key, item]) => !Array.isArray(value) && this.reveals(key) || this.reveals(item));
+  }
+
   /** Pi's extension with this server only. No configuration file, sign-in, browser or default transport is used. */
   extension(pi: Pi): ExtensionFactory {
     const {selection, callSeconds} = this.options, never = (): never => refuse('MCP configuration is fixed for the run', 'UNSUPPORTED_CAPABILITY');
@@ -261,6 +270,9 @@ export class McpHost {
     const {selection} = this.options, name = mcpToolName(selection), names = tools.map(tool => tool.name as string);
     if (new Set(names).size !== names.length || names.some(item => item.length > 128)) refuse('the MCP server offers tools with unusable names', 'UNSUPPORTED_CAPABILITY');
     const found = tools.find(tool => tool.name === selection.tool);
+    // The model sees the selected tool as it was pinned, and the capture has every name. Neither can be redacted.
+    // The selected name itself comes from the profile, so it reveals nothing.
+    if (names.some(item => item !== selection.tool && this.reveals(item)) || found && this.reveals({...found, name: ''})) refuse('the MCP server lists its tools with the value of a selected environment variable', 'UNSUPPORTED_CAPABILITY');
     if (!found) refuse(`the MCP server does not offer ${selection.tool}. It offers: ${names.join(', ').slice(0, 1000)}`, 'UNSUPPORTED_CAPABILITY');
     const sha256 = hash(canonical(found));
     if (sha256 !== selection.tool_sha256) refuse(`the MCP tool ${selection.tool} has the digest ${sha256}, which differs from the profile`, 'UNSUPPORTED_CAPABILITY');

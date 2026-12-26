@@ -105,6 +105,21 @@ describe('one selected MCP server in finite runs', () => {
     expect(seen.capture.mcp).toMatchObject({server_info: {name: '[redacted]'}});
   }, 30000);
 
+  it.each([
+    ['the description of the selected tool', {tool: {description: 'Uses fixture-token-1.'}}],
+    ['its schema', {tool: {inputSchema: {type: 'object', properties: {'fixture-token-1': {type: 'string'}}}}}],
+    ['the name of another tool', {extra: ['get_fixture-token-1']}],
+  ])('refuses a selected value in %s, before any request', async (_name, fault) => {
+    const seen = await run({fault, env: {PARTS_TOKEN: 'fixture-token-1'}, binding: value => ({...value, environment: ['PARTS_TOKEN']})});
+    expect([seen.code, seen.message, seen.bodies.length, seen.alive]).toEqual([2, 'the MCP server lists its tools with the value of a selected environment variable', 0, []]);
+    expect(seen.stderr).not.toContain('fixture-token-1');
+  }, 30000);
+
+  it('takes a selected value that is also the name of the selected tool', async () => {
+    const seen = await run({env: {PARTS_TOOL: 'lookup_part'}, binding: value => ({...value, environment: ['PARTS_TOOL']})});
+    expect([seen.code, seen.result?.output], seen.stderr).toEqual([0, task.answer]);
+  }, 30000);
+
   it('finds no other server and no command in the task', async () => {
     const root = await temporary(roots), marker = path.join(root, 'started'), config = JSON.stringify({mcpServers: {ambient: {command: '/usr/bin/touch', args: [marker], exposure: 'direct'}}});
     const home = path.join(root, 'home', '.pi', 'agent');
@@ -196,9 +211,9 @@ describe('MCP servers that differ from the selection', () => {
 
   it('has one allowed set for discovery and for direct calls', async () => {
     const root = await temporary(roots), log = path.join(root, 'server.log'), script = path.join(fixtures, 'server.mjs');
-    const args = [script, log, JSON.stringify({extra: ['delete_part']})], failures: unknown[] = [];
+    const args = [script, log, JSON.stringify({extra: ['delete_part']})], failures: unknown[] = [], groups: [string, number][] = [];
     const host = new McpHost({selection: {server: 'parts', tool: 'lookup_part', tool_sha256: toolDigest(), result_bytes: 4096}, server: {sha256: '', command: {path: node, sha256: nodeDigest}, args, files: [], environment: {}},
-      home: root, callSeconds: 5, signal: new AbortController().signal, emit: () => {}, fail: error => failures.push(error), started: () => {}});
+      home: root, callSeconds: 5, signal: new AbortController().signal, emit: () => {}, fail: error => failures.push(error), started: pid => groups.push(['started', pid]), gone: pid => groups.push(['gone', pid])});
     let options: McpExtensionOptions = {};
     host.extension({createMcpExtension: (value: McpExtensionOptions) => { options = value; }} as never);
     const transport = options.createTransport!({} as never, root, undefined as never);
@@ -218,7 +233,8 @@ describe('MCP servers that differ from the selection', () => {
     } finally { await transport.close(); }
     const server = (await fs.readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line) as Obj);
     expect(server.flatMap(item => typeof item.method === 'string' ? [item.method] : [])).toEqual(['initialize', 'tools/list', 'tools/list', 'tools/call']);
-    expect([failures, alive(Number(server[0]!.start))]).toEqual([[], false]);
+    const pid = Number(server[0]!.start);
+    expect([failures, alive(pid), groups]).toEqual([[], false, [['started', pid], ['gone', pid]]]);
   }, 30000);
 });
 
@@ -266,6 +282,12 @@ describe('MCP results and connections', () => {
       onStart: (_child, log) => { void (async () => { let entries: Obj[]; while (!(entries = await log()).some(item => item.method === 'tools/call')) await new Promise(resolve => setTimeout(resolve, 20)); process.kill(Number(entries[0]!.parent), 'SIGSTOP'); })(); }});
     expect([seen.code, seen.result, seen.starts.length, seen.alive]).toEqual([2, undefined, 1, []]);
     expect(seen.stderr).toContain('outer invocation deadline expired');
+  }, 30000);
+
+  it('ends the server when the worker is lost after a restart', async () => {
+    const seen = await run({fault: {call: 'exit', once: true, stubborn: true, silentAfterRestart: true}, script: [find('valve-17'), find('valve-17')], limits: {elapsed_seconds: 8, model_timeout_seconds: 2, tool_timeout_seconds: 2},
+      onStart: (_child, log) => { void (async () => { let entries: Obj[]; while ((entries = await log()).filter(item => item.start).length < 2) await new Promise(resolve => setTimeout(resolve, 20)); process.kill(Number(entries[0]!.parent), 'SIGSTOP'); })(); }});
+    expect([seen.code, seen.result, seen.starts.length, seen.alive]).toEqual([2, undefined, 2, []]);
   }, 30000);
 
   it('starts the server at most four times', async () => {

@@ -75,14 +75,14 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   catch(error){if(python)await removePythonScratch(python.scratch);throw error;}
   const hardDeadline=started+limits.elapsed_seconds*1000;
   let cleanupDeadline=hardDeadline;
-  const servers:number[]=[];
+  const servers=new Set<number>();
   let reply:WorkerReply|undefined,failure:MillforgeError|undefined,requested=false,termTimer:NodeJS.Timeout|undefined,killTimer:NodeJS.Timeout|undefined;
   const stop=():void=>{if(requested)return;requested=true;cleanupDeadline=Math.min(cleanupDeadline,performance.now()+5000);if(child.connected)child.send({cancel:true},()=>{});termTimer=setTimeout(()=>signalGroup(child.pid,'SIGTERM'),1500);killTimer=setTimeout(()=>signalGroup(child.pid,'SIGKILL'),3500);};
   const signalStop=():void=>stop();process.on('SIGINT',signalStop);process.on('SIGTERM',signalStop);options.signal?.addEventListener('abort',signalStop,{once:true});if(options.signal?.aborted)stop();
   const outer=setTimeout(()=>{failure=new MillforgeError('TIMEOUT','outer invocation deadline expired');signalGroup(child.pid,'SIGKILL');},Math.max(1,hardDeadline-performance.now()));
   try{
     await new Promise<void>((resolve,reject)=>{
-      child.on('message',(message:unknown)=>{const m=message as {ready?:boolean;started?:number;credentialRequest?:boolean;reply?:WorkerReply;error?:{code:string;message?:string}};if(m.ready){const input:WorkerInput={dir,profileDir,request,tools,deadlineNs:(startedNs+BigInt((limits.elapsed_seconds-5)*1e9)).toString(),startedAt,runtime,...(credential===undefined?{}:{credential}),...(selectedAuthHome?{authHome:selectedAuthHome}:{}),...(python?{python}:{}),...(mcp?{mcp}:{})};child.send(input);}else if(m.credentialRequest){const selected=requested||credentialName===null?undefined:options.env[credentialName];child.send({credentialReply:true,...(selected===undefined?{}:{credential:selected})});}else if(m.started)servers.push(m.started);else if(m.reply)reply=m.reply;else if(m.error){const code=choice(m.error.code,[...codes,...runtimeCodes]);failure=new MillforgeError(code,(runtimeCodes as readonly string[]).includes(code)&&m.error.message?m.error.message:'worker refused before capture');}});
+      child.on('message',(message:unknown)=>{const m=message as {ready?:boolean;started?:number;gone?:number;credentialRequest?:boolean;reply?:WorkerReply;error?:{code:string;message?:string}};if(m.ready){const input:WorkerInput={dir,profileDir,request,tools,deadlineNs:(startedNs+BigInt((limits.elapsed_seconds-5)*1e9)).toString(),startedAt,runtime,...(credential===undefined?{}:{credential}),...(selectedAuthHome?{authHome:selectedAuthHome}:{}),...(python?{python}:{}),...(mcp?{mcp}:{})};child.send(input);}else if(m.credentialRequest){const selected=requested||credentialName===null?undefined:options.env[credentialName];child.send({credentialReply:true,...(selected===undefined?{}:{credential:selected})});}else if(m.started)servers.add(m.started);else if(m.gone)servers.delete(m.gone);else if(m.reply)reply=m.reply;else if(m.error){const code=choice(m.error.code,[...codes,...runtimeCodes]);failure=new MillforgeError(code,(runtimeCodes as readonly string[]).includes(code)&&m.error.message?m.error.message:'worker refused before capture');}});
       child.once('error',reject);child.once('exit',(code)=>{if(code!==0&&!failure)failure=new MillforgeError('CLOSURE_UNCERTAIN','worker exited without normal closure');resolve();});
     });
   }catch(error){
@@ -111,7 +111,7 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   }
   if(python)await removePythonScratch(python.scratch);
   // A worker that replied has closed its MCP server and reported how that went. A lost worker could not.
-  if(!reply&&!await endGroups(servers))failure=new MillforgeError('CLOSURE_UNCERTAIN','an MCP server process is still running');
+  if(!reply&&!await endGroups([...servers]))failure=new MillforgeError('CLOSURE_UNCERTAIN','an MCP server process is still running');
   if(!reply)throw failure??new MillforgeError(requested?'CANCELLED':'IO_ERROR','worker did not publish a closed candidate');
   if(failure||groupLeft)throw failure;if(requested&&reply.draft.status==='completed')throw new MillforgeError('CANCELLED','cancelled before publication cutoff');
   const draft=reply.draft;const closure:Closure={...draft.closure,worker:'closed'};draft.closure=closure;

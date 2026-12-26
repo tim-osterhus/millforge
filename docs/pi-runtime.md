@@ -379,8 +379,10 @@ estimates. Set `reserve_tokens` above `max_output_tokens`.
 
 The trace has `compaction_start` and `compaction_end` around the summary requests,
 or `compaction_skipped` with the reason: `FINAL_RESERVE`, `SUMMARY_LIMIT`,
-`FINISHED`, or `TRIGGER` if Pi ever asks for another kind of compaction. The full tool results stay in the trace. `inspect` checks
-the budget and the number of requests again.
+`FINISHED`, or `TRIGGER` if Pi ever asks for another kind of compaction. The full tool
+results stay in the trace. `inspect` checks the budget and the number of requests
+again. It cannot compute the digest of a summary again, or notice that a
+`compaction_skipped` record was removed.
 
 In a scripted task with an 8,000-token window, the run without compaction failed.
 With it, the run finished and still used a fact from the first file. It made 13
@@ -425,9 +427,12 @@ the whole tool as the server lists it.
 server gets `PATH=/usr/bin:/bin`, `LANG`, and an empty directory of the run as its
 working directory, `HOME` and `TMPDIR`. Name further variables in `environment` to
 pass them from your shell. The capture has only their names. Values of 8 or more
-characters are replaced with `[redacted]` in everything the server returns. A value
-that reaches the model another way, such as from a file, is not hidden. The server is
-not told the workspace path. No other MCP configuration is read.
+characters are replaced with `[redacted]` in results and errors of calls, and in the
+server's name and version. A tool list cannot be redacted, because the tool is pinned.
+The run stops before the model or a record gets one if it has such a value in the
+selected tool or in the name of another. A value that reaches the model another way,
+such as from a file, is not hidden. The server is not told the workspace path. No
+other MCP configuration is read.
 
 This limits what Millforge hands over, not what the program can do. A server runs
 with your rights and can read your files and use the network. `readOnlyHint` is
@@ -455,7 +460,8 @@ server moves to another group is not followed.
 The capture has the server's name and version, the names of its tools and the pinned
 digests. It has a digest in place of the arguments. The trace has `mcp_connection`
 when a connection ends early, and for each later start, whether it worked or failed.
-`inspect` checks the order.
+`inspect` checks the order. It cannot notice that every one of these records was
+removed.
 
 MCP can be combined with the observer and compaction, but not with tool search.
 HTTP servers, sign-in, resources and prompts are not supported.
