@@ -281,6 +281,7 @@ directory or project for others.
 | --- | --- | --- | --- |
 | `millforge-tool-observer/v1` | `tool_observer` | `tool-observer` | Records when tool calls keep failing in the same way. |
 | `pi-compaction/v1` | `compaction` | `compaction` | Lets Pi summarize older messages when the context fills up. |
+| `pi-mcp-stdio/v1` | `mcp` | `mcp-stdio` | Adds one read-only tool of one local MCP server. |
 | `pi-tool-search/v1` | `tool_search` | `tool-search` | Declares some tools only after the model searches for them. |
 
 Version 8 runs only with the default Pi, through `millforge run`, with the
@@ -383,6 +384,76 @@ With it, the run finished and still used a fact from the first file. It made 13
 requests instead of the 10 needed with a large window. No real model has been
 tested, so check how well yours summarizes before you rely on it.
 
+### One MCP tool
+
+A profile can add one read-only tool of one local MCP server that speaks over stdio.
+The profile names the server and pins the tool. A separate file says which program
+that is on this machine, so the profile stays portable.
+
+```json
+"capabilities": {"extensions": ["pi-mcp-stdio/v1"], "packages": []},
+"mcp": {"server": "parts", "tool": "lookup_part", "tool_sha256": "<digest>", "result_bytes": 4096}
+```
+
+```json
+{
+  "schema": "millforge-mcp-binding/v1",
+  "server": "parts",
+  "command": {"path": "/usr/bin/node", "sha256": "<digest>"},
+  "args": ["/opt/parts/server.mjs"],
+  "files": [{"path": "/opt/parts/server.mjs", "sha256": "<digest>"}],
+  "environment": []
+}
+```
+
+```sh
+millforge run --profile PROFILE --request REQUEST --output-dir NEW_DIR --mcp-binding BINDING
+```
+
+Use `shasum -a 256 FILE` for the file digests. An argument that is the absolute path
+of a file must be listed in `files`. List the other files that the server loads too,
+because Millforge checks only what is listed. For `tool_sha256`, run once with 64
+zeros. The run stops before any model request, and `diagnostic.json` in the output
+directory has the digest that the server's tool has now. Read the tool's description
+and schema before you pin it, because the model will see both. The digest covers
+the whole tool as the server lists it.
+
+**What the server gets.** Millforge starts the program itself, without a shell. The
+server gets `PATH=/usr/bin:/bin`, `LANG`, and an empty directory of the run as its
+working directory, `HOME` and `TMPDIR`. Name further variables in `environment` to
+pass them from your shell. Their values are not recorded, and values of 8 or more
+characters are replaced with `[redacted]` in results. The server is not told the
+workspace path. No other MCP configuration is read.
+
+This limits what Millforge hands over, not what the program can do. A server runs
+with your rights and can read your files and use the network. `readOnlyHint` is
+required, but it is only the server's own statement.
+
+**What the model gets.** One tool, named `mcp__SERVER__TOOL`. The server may offer
+others. They are listed in the capture and cannot be called.
+
+- Only plain text reaches the model. Other content, or more than `result_bytes` (at
+  most 20,480), becomes a failed call with the reason. Structured content, server
+  instructions, log messages and error output are dropped.
+- If the server stops or sends something that is not valid, the call fails and is
+  not repeated. The next call starts the server again, at most four times in a run.
+- Before each start, Millforge checks the pinned files again. If they differ, or if
+  the server changes any of its tools during the run, the run ends with
+  `UNSUPPORTED_CAPABILITY`.
+- A call that takes longer than `tool_timeout_seconds` ends the run with `TIMEOUT`.
+  The same limit applies to the start of the server.
+
+At the end, Millforge closes the server's input. It ends the server and its process
+group if they are still there after half a second, and reports `CLOSURE_UNCERTAIN`
+if they stay. A process that the server moves to another group is not followed.
+
+The capture has the server's name and version, the names of its tools and the pinned
+digests. It has digests in place of arguments. The trace has `mcp_connection` when a
+connection ends early or is made again, and `inspect` checks the order.
+
+MCP can be combined with the observer and compaction, but not with tool search.
+HTTP servers, sign-in, resources and prompts are not supported.
+
 ### Adding another extension
 
 There is no general plugin interface. Each extension is reviewed and added to the
@@ -392,6 +463,9 @@ tools and handlers it may register:
 - **Tool search** uses Pi's factory and one new kind of evidence, the exposed tools.
 - **The tool observer** is Millforge's own factory with one handler and no tools.
 - **Compaction** turns on Pi's own setting, with a Millforge factory that guards it.
+- **MCP** uses Pi's factory with Millforge's own transport, which starts the server
+  and checks each message. The profile has the portable part of the selection, and a
+  binding file has the part that belongs to one machine.
 - **Codemode** uses Pi's factory in profile v3. Its nested calls need their own
   budgets and records, so it is not one more row in this table.
 

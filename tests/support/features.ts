@@ -76,8 +76,9 @@ export function featureProfile(origin: string, change: Obj = {}, extensions: str
 }
 
 export interface Run {code: number | null; stderr: string; result: Result | undefined; capture: Obj; trace: Trace[]; workspace: string; root: string; out: string}
-export interface Launch {profile: Obj; files?: Record<string, string>; task?: string; env?: NodeJS.ProcessEnv; root: string; name?: string; onStart?: (child: ChildProcess) => void}
-export const cli = path.resolve('dist/node/src/cli.js');
+export interface Launch {profile: Obj; files?: Record<string, string>; task?: string; env?: NodeJS.ProcessEnv; root: string; name?: string; args?: string[]; onStart?: (child: ChildProcess) => void}
+/** The built CLI, or the installed one that `MILLFORGE_TEST_CLI` names. */
+export const cli = path.resolve(process.env.MILLFORGE_TEST_CLI ?? 'dist/node/src/cli.js');
 
 export async function command(args: string[], env: NodeJS.ProcessEnv = {}, onStart?: (child: ChildProcess) => void): Promise<{code: number | null; stdout: string; stderr: string}> {
   const child = spawn(process.execPath, [cli, ...args], {env: {PATH: process.env.PATH ?? '', ...env}, stdio: ['ignore', 'pipe', 'pipe']});
@@ -95,7 +96,7 @@ export async function temporary(roots: string[]): Promise<string> {
 }
 
 /** One finite invocation. The saved run is read back with `inspect`, so every test also checks the saved records. */
-export async function invoke({profile, files = {}, task = 'Use the fixture.', env = {}, root, name = 'run', onStart}: Launch): Promise<Run> {
+export async function invoke({profile, files = {}, task = 'Use the fixture.', env = {}, root, name = 'run', args = [], onStart}: Launch): Promise<Run> {
   const dir = path.join(root, name), workspace = path.join(dir, 'workspace'), profileDir = path.join(dir, 'profile'), out = path.join(dir, 'out');
   await fs.mkdir(workspace, {recursive: true});
   for (const [file, data] of Object.entries(files)) await fs.writeFile(path.join(workspace, file), data);
@@ -104,7 +105,7 @@ export async function invoke({profile, files = {}, task = 'Use the fixture.', en
   if (created.code !== 0) throw new Error(created.stderr);
   await fs.writeFile(path.join(dir, 'request.json'), JSON.stringify({schema: 'millforge-request/v1', request_id: name, profile_id: profile.profile_id,
     profile_digest: (JSON.parse(created.stdout) as Obj).digest, expected_mode: 'agent', task, context: [], workspace, limits: {}, correlation: {}}));
-  const {code, stderr} = await command(['run', '--profile', profileDir, '--request', path.join(dir, 'request.json'), '--output-dir', out], {HOME: root, ...env}, onStart);
+  const {code, stderr} = await command(['run', '--profile', profileDir, '--request', path.join(dir, 'request.json'), '--output-dir', out, ...args], {HOME: root, ...env}, onStart);
   const saved = await fs.access(path.join(out, 'result.json')).then(() => true, () => false);
   if (!saved) return {code, stderr: stderr + await fs.readFile(path.join(out, 'diagnostic.json'), 'utf8').catch(() => ''), result: undefined, capture: {}, trace: [], workspace, root, out};
   const inspected = await command(['inspect', '--run', out]);

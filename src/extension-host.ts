@@ -19,7 +19,8 @@ export function assertExtensions(result: LoadExtensionsResult, selected: readonl
     if (item.resolvedPath !== item.path || item.hidden || item.replaceable) changed(`${id} identity`);
     if (!same([...item.tools.keys()], expected.tools)) changed(`${id} tools`);
     if (!same([...item.handlers.keys()], expected.handlers)) changed(`${id} handlers`);
-    if (item.commands.size || item.flags.size || item.shortcuts.size || item.messageRenderers.size || item.toolRenderers?.length ||
+    if (!same([...item.commands.keys()], expected.commands)) changed(`${id} commands`);
+    if (item.flags.size || item.shortcuts.size || item.messageRenderers.size || (item.toolRenderers?.length ?? 0) !== expected.renderers ||
         item.entryRenderers?.size || item.markdownTransformer) changed(`${id} registrations`);
   });
   const {pendingProviderRegistrations: a, pendingNativeProviderRegistrations: b, pendingVirtualModelRegistrations: c} = result.runtime;

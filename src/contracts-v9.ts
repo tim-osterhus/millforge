@@ -1,7 +1,7 @@
 /** Portable agent profile with selected Pi extensions (v8) and its records (v9). Pure data checks that never look for an SDK. */
 import {
   type Json, type Obj, type Request, type Result, type Trace, bytes, canonical, choice, digest, exact, integer, list, object,
-  refuse, tools, uniqueStrings,
+  absolute, refuse, text, tools, uniqueStrings,
 } from './contracts.js';
 import {
   type CaptureV8, type ProfileV7, requiredCapabilities, validateCaptureV8, validateProfileV7, validateResultV8, validateTraceV8,
@@ -14,15 +14,21 @@ import {
 export const extensions = {
   'millforge-tool-observer/v1': {
     capability: 'tool-observer', field: 'tool_observer', package: '@millrace-ai/millforge', factory: 'createToolObserver',
-    tools: [], handlers: ['tool_execution_end'],
+    tools: [], handlers: ['tool_execution_end'], commands: [], renderers: 0,
   },
   'pi-compaction/v1': {
     capability: 'compaction', field: 'compaction', package: '@millrace-ai/millforge', factory: 'createCompactionGuard',
-    tools: [], handlers: ['session_before_compact', 'session_compact', 'session_compact_failed', 'context'],
+    tools: [], handlers: ['session_before_compact', 'session_compact', 'session_compact_failed', 'context'], commands: [], renderers: 0,
+  },
+  // Its tool is registered once the server has offered it, so the capture has it in `mcp`. Finite runs never expand commands.
+  'pi-mcp-stdio/v1': {
+    capability: 'mcp-stdio', field: 'mcp', package: '@earendil-works/pi-coding-agent', factory: 'createMcpExtension',
+    tools: [], handlers: ['session_start', 'before_agent_start', 'tool_call', 'turn_start', 'mcp_servers_change', 'session_shutdown'],
+    commands: ['mcp'], renderers: 1,
   },
   'pi-tool-search/v1': {
     capability: 'tool-search', field: 'tool_search', package: '@earendil-works/pi-coding-agent', factory: 'createToolSearchExtension',
-    tools: ['tool_search'], handlers: [],
+    tools: ['tool_search'], handlers: [], commands: [], renderers: 0,
   },
 } as const;
 export type ExtensionId = keyof typeof extensions;
@@ -39,7 +45,26 @@ export interface ProfileV8 extends Omit<ProfileV7, 'schema' | 'mode' | 'runtime'
   tool_observer?: {repeated_failures: number};
   /** Let Pi summarize older messages before a request that would not leave `reserve_tokens` free. */
   compaction?: CompactionPolicy;
+  /** One read-only tool of one local stdio MCP server. */
+  mcp?: McpSelection;
 }
+export interface McpSelection {
+  /** A name that the machine-local binding file maps to an executable. */
+  server: string;
+  tool: string;
+  /** Digest of the canonical JSON of the whole tool as the server lists it. */
+  tool_sha256: string;
+  /** Longest result text that the model may receive. */
+  result_bytes: number;
+}
+/** Pi cuts longer results in the middle and saves the rest in a file, so nothing longer is accepted. */
+export const mcpResultBytes = 20480;
+/** Most times that one run may start the server, including the first. */
+export const mcpConnections = 4;
+export type McpBindingRecord = {sha256: string; command: Obj; args_sha256: string; files: Obj[]; environment: string[]};
+/** What the server offered at the first connection. `name` is the only tool of it that the model can call. */
+export type McpCapture = {server: string; tool: string; name: string; tool_sha256: string; catalog_sha256: string; offered: string[];
+  server_info: {name: string; version: string; protocol: string}; binding: McpBindingRecord};
 export interface CompactionPolicy {
   reserve_tokens: number;
   /** Recent messages that stay as they are, in Pi's token estimate. */
@@ -56,6 +81,7 @@ export interface CaptureV9 extends Omit<CaptureV8, 'schema'> {
   schema: 'millforge-capture/v9';
   extensions: Obj[];
   deferred_tools: DeclaredTool[];
+  mcp?: McpCapture;
 }
 export type ResultV9 = Omit<Result, 'schema'> & {schema: 'millforge-result/v9'};
 export type TraceV9 = Omit<Trace, 'schema'> & {schema: 'millforge-trace/v9'};
@@ -64,13 +90,19 @@ const same = (a: unknown, b: unknown): boolean => canonical(a as Json) === canon
 export const sorted = (names: readonly string[]): string[] => [...names].sort();
 export const selects = (profile: ProfileV8, id: ExtensionId): boolean => profile.capabilities.extensions.includes(id);
 export const deferredTools = (profile: ProfileV8): string[] => profile.tool_search?.deferred ?? [];
+const callable = (server: string, tool: string): string => `mcp__${server}__${tool}`.replace(/[^A-Za-z0-9_]/g, '_');
+/** Pi's name for the selected MCP tool, which the model calls. */
+export const mcpToolName = ({server, tool}: McpSelection): string => callable(server, tool);
 /** Tools declared in the first request, before any search. */
 export const initialTools = (profile: ProfileV8): string[] =>
-  [...profile.tools, ...profile.capabilities.extensions.flatMap(id => [...extensions[id].tools])];
+  [...profile.tools, ...profile.capabilities.extensions.flatMap(id => [...extensions[id].tools]), ...(profile.mcp ? [mcpToolName(profile.mcp)] : [])];
+const pattern = (value: unknown, form: RegExp, what: string): string => typeof value === 'string' && form.test(value) ? value : refuse(`invalid ${what}`);
+export const mcpServerName = (value: unknown): string => pattern(value, /^[a-z][a-z0-9_]{0,31}$/, 'MCP server name');
+export const environmentName = (value: unknown): string => pattern(value, /^[A-Za-z_][A-Za-z0-9_]{0,127}$/, 'environment variable name');
 
 /** The v7 form with every native tool and no extension. The common checks and the provider binding use it. */
 export function portableProfile(profile: ProfileV8): ProfileV7 {
-  const {tool_search: _search, tool_observer: _observer, compaction: _compaction, ...common} = profile;
+  const {tool_search: _search, tool_observer: _observer, compaction: _compaction, mcp: _mcp, ...common} = profile;
   return {...common, schema: 'millforge-profile/v7', tools: [...profile.tools, ...deferredTools(profile)],
     runtime: {...profile.runtime, requires: requiredCapabilities(profile)}, capabilities: {extensions: [], packages: []}};
 }
@@ -104,6 +136,13 @@ export function validateProfileV8(value: unknown): ProfileV8 {
     integer(policy.summary_requests, 1, 16);
     if (reserve + keep >= integer(window)) refuse('reserve_tokens and keep_recent_tokens must leave room in model.context_tokens');
   }
+  if (p.mcp !== undefined) {
+    const selection = exact(p.mcp, ['server', 'tool', 'tool_sha256', 'result_bytes']);
+    const name = callable(mcpServerName(selection.server), pattern(selection.tool, /^[A-Za-z0-9_.-]{1,128}$/, 'MCP tool name'));
+    if (name.length > 64) refuse('the MCP server and tool names are too long together');
+    digest(selection.tool_sha256); integer(selection.result_bytes, 1, mcpResultBytes);
+    if (p.tool_search !== undefined) refuse('an MCP tool cannot be combined with tool search', 'UNSUPPORTED_CAPABILITY');
+  }
   const profile = p as unknown as ProfileV8;
   // `requires` follows from the profile, so an author cannot understate it.
   const requires = sorted([...requiredCapabilities(profile), ...selected.map(id => extensions[id].capability)]);
@@ -123,7 +162,7 @@ function declaredTools(value: unknown, names: readonly string[]): DeclaredTool[]
 }
 /** Restate a v9 capture as v8: every native tool in profile order, without the extension blocks. */
 function portableCapture(capture: CaptureV9, profile: ProfileV8): CaptureV8 {
-  const {extensions: _extensions, deferred_tools: deferred, ...common} = capture;
+  const {extensions: _extensions, deferred_tools: deferred, mcp: _mcp, ...common} = capture;
   const schemas = new Map([...capture.tool_schemas.map(item => [item.name, item.sha256] as const),
     ...deferred.map(item => [item.name, item.schema_sha256] as const)]);
   const names = portableProfile(profile).tools;
@@ -139,11 +178,27 @@ export const extensionRecord = (id: ExtensionId): Obj => {
   return {id, package: name, factory, tools: [...registered], handlers: [...handlers]};
 };
 
+function capturedMcp(value: unknown, selection: McpSelection | undefined): void {
+  if (!selection) return value === undefined ? undefined : refuse('a capture without an MCP selection has an MCP server');
+  const {server, tool, name, tool_sha256, catalog_sha256, offered, server_info, binding} =
+    exact(value, ['server', 'tool', 'name', 'tool_sha256', 'catalog_sha256', 'offered', 'server_info', 'binding']);
+  if (!same({server, tool, tool_sha256, name}, {server: selection.server, tool: selection.tool, tool_sha256: selection.tool_sha256, name: mcpToolName(selection)})) {
+    refuse('the captured MCP tool differs from the profile');
+  }
+  digest(catalog_sha256);
+  if (!uniqueStrings(offered, 256, item => text(item, 256)).includes(selection.tool)) refuse('the MCP server did not offer the selected tool');
+  for (const item of Object.values(exact(server_info, ['name', 'version', 'protocol']))) text(item, 256);
+  const bound = exact(binding, ['sha256', 'command', 'args_sha256', 'files', 'environment']);
+  digest(bound.sha256); digest(bound.args_sha256); uniqueStrings(bound.environment, 16, environmentName);
+  for (const item of [bound.command, ...list(bound.files, 64)]) { const file = exact(item, ['path', 'sha256']); absolute(file.path); digest(file.sha256); }
+}
+
 export function validateCaptureV9(value: unknown, profile: ProfileV8, request: Request, profileDigest: string): CaptureV9 {
   const capture = object(value);
   if (capture.schema !== 'millforge-capture/v9') refuse('record/profile family mismatch', 'UNSUPPORTED_VERSION');
   if (!same(capture.extensions, profile.capabilities.extensions.map(extensionRecord))) refuse('captured extensions differ from the profile');
   declaredTools(capture.deferred_tools, deferredTools(profile));
+  capturedMcp(capture.mcp, profile.mcp);
   const names = uniqueStrings(capture.tool_names, 64);
   if (!same(sorted(names), sorted(initialTools(profile)))) refuse('captured tools differ from the profile');
   const schemas = list(capture.tool_schemas, 64).map(item => exact(item, ['name', 'sha256']));
@@ -196,6 +251,13 @@ export function validateTraceV9(value: unknown, profile: ProfileV8, request: Req
     const end = exact(payload, ['status', 'summary_sha256', 'summary_bytes']);
     if (choice(end.status, ['completed', 'failed']) === 'completed') { digest(end.summary_sha256); integer(end.summary_bytes, 1); }
     else if (end.summary_sha256 !== null || end.summary_bytes !== null) refuse('a failed compaction has no summary');
+  }
+  if (kind === 'mcp_connection') {
+    const {connection, status, reason} = exact(payload, ['connection', 'status', 'reason']);
+    if (!profile.mcp) refuse('a connection without an MCP selection');
+    integer(connection, 1, mcpConnections);
+    if (choice(status, ['connected', 'closed']) === 'connected' ? reason !== null : !['EOF', 'PROTOCOL'].includes(String(reason))) refuse('invalid MCP connection record');
+    common = 'output_partial'; payload = {text: ''};
   }
   if (String(kind).startsWith('compaction_')) { common = 'output_partial'; payload = {text: ''}; }
   const checked = {...portableProfile(profile), tools: all};
@@ -260,10 +322,27 @@ export function reconcileCompactions(trace: readonly Trace[], profile: ProfileV8
       if (sent > running.requests || payload.status === 'completed' && sent !== running.requests) refuse('a compaction used another number of requests');
       resumed = payload.status !== 'completed';
       running = undefined;
-    } else if (running && !['model_start', 'provider_payload', 'http_attempt', 'model_end', 'output_partial'].includes(kind)) {
+    } else if (running && !['model_start', 'provider_payload', 'http_attempt', 'model_end', 'output_partial', 'mcp_connection'].includes(kind)) {
       if (kind === 'terminal' && payload.status !== 'completed') running = undefined;
       else refuse('a compaction did not finish');
     } else if (kind === 'terminal' && payload.status === 'completed' && !resumed) refuse('no request followed a compaction');
+  }
+}
+
+/** Follow the MCP connections through a saved trace: numbered starts, and no completed call without a connection. */
+export function reconcileConnections(trace: readonly Trace[], profile: ProfileV8): void {
+  if (!profile.mcp) return;
+  const name = mcpToolName(profile.mcp);
+  let current = 1, open = true, usable = false, call: unknown;
+  for (const {kind, payload} of trace) {
+    if (kind === 'mcp_connection') {
+      const connected = payload.status === 'connected', number = Number(payload.connection);
+      if (connected ? open || number <= current : !open || number !== current) refuse('MCP connections are out of order');
+      current = number;
+      open = connected;
+      usable ||= connected;
+    } else if (kind === 'tool_start' && payload.name === name) { call = payload.call_id; usable = open; }
+    else if (kind === 'tool_end' && payload.call_id === call && payload.status === 'completed' && !usable) refuse('an MCP call completed without a connection');
   }
 }
 export type FailureRun = {key: string; count: number};

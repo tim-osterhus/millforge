@@ -16,6 +16,7 @@ import {type ExtensionId,deferredTools,initialTools,portableProfile,selects} fro
 import {ToolExposure,deferredDefinitions,extensionCapture,loadExtensions} from './extension-host.js';
 import {createToolObserver} from './tool-observer.js';
 import {createCompactionGuard} from './compaction.js';
+import {McpHost} from './mcp-host.js';
 import {ordinaryProfile} from './contracts-v8.js';
 import {groupExists,signalGroup} from './process-group.js';
 import {CodemodeGuard,assertCodemodeRoots,codemodeDeclarations,materializeCodemode} from './codemode-host.js';
@@ -143,20 +144,27 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     try{
       for(const call of toolTimers.values())clearTimeout(call.timer);
       toolTimers.clear();
-      if(session){idle=false;await Promise.race([session.abort().then(()=>session!.waitForIdle()).then(()=>{idle=true;}),delay(1500)]);session.dispose();}
-      if(processes)toolClosed=await processes.close();
+      const closingServer=session&&mcp?.close(session);
+      if(session){idle=false;await Promise.race([session.abort().then(()=>session!.waitForIdle()).then(()=>{idle=true;}),delay(1500)]);}
+      if(closingServer)toolClosed=await closingServer;
+      session?.dispose();
+      if(processes)toolClosed=await processes.close()&&toolClosed;
     }finally{
       if(closingPython)toolClosed=(await closingPython)&&toolClosed;
       guard?.dispose();
     }
   })();
   let binding:Awaited<ReturnType<typeof createBinding>>|undefined;
-  const redact=(value:Json):Json=>{if(typeof value==='string'){for(const secret of [binding?.oauthLease?.credential.access,binding?.oauthLease?.credential.refresh,input.credential].filter((x):x is string=>!!x).sort((a,b)=>b.length-a.length))value=value.split(secret).join('[redacted]');return value;}return Array.isArray(value)?value.map(redact):value!==null&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,v])=>[key,redact(v)])):value;};
+  const redact=(value:Json):Json=>{if(typeof value==='string'){for(const secret of [binding?.oauthLease?.credential.access,binding?.oauthLease?.credential.refresh,input.credential,...Object.values(input.mcp?.environment??{}).filter(x=>x.length>=8)].filter((x):x is string=>!!x).sort((a,b)=>b.length-a.length))value=value.split(secret).join('[redacted]');return value;}return Array.isArray(value)?value.map(redact):value!==null&&typeof value==='object'?Object.fromEntries(Object.entries(value).map(([key,v])=>[key,redact(v)])):value;};
   const observer=extended?.tool_observer?createToolObserver({threshold:extended.tool_observer.repeated_failures,signal:controller.signal,redact:text=>redact(text) as string}):undefined;
   const emit=(kind:string,payload:Obj):void=>{payload=redact(payload) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');if(problem&&!['model_end','tool_end','tool_observation','compaction_end',...(codemode?['nested_join']:[])].includes(kind))throw problem;if(kind==='tool_end'){const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');toolBytes+=size;processes?.retainText(toolBytes);}if(kind==='output_partial'){const size=bytes(String(payload.text));if(outputBytes+size>limits.output_bytes)refuse('assistant output exceeds ceiling','OUTPUT_LIMIT');outputBytes+=size;}trace.append(kind,payload);};
   const plainTask=[...input.request.context,input.request.task].join('\n\n');
   const compaction=extended?.compaction?createCompactionGuard({policy:extended.compaction,task:plainTask,remaining:()=>limits.model_requests-(trace?.modelStarts??0),emit,
     fail:error=>{problem??=publicError(error);controller.abort();}}):undefined;
+  const stopRun=(error:MillforgeError):void=>{problem??=error;controller.abort();};
+  if(extended?.mcp&&!input.mcp)refuse('the MCP binding was not admitted','UNSUPPORTED_CAPABILITY');
+  const mcp=extended?.mcp?new McpHost({selection:extended.mcp,server:input.mcp!,home:path.join(input.dir,'pi','mcp'),callSeconds:limits.tool_timeout_seconds,signal:controller.signal,fail:stopRun,redact:text=>redact(text) as string,
+    emit:(kind,payload)=>{if(problem)return;try{emit(kind,payload);}catch(error){stopRun(publicError(error));}}}):undefined;
   const emitEnd=(payload:Obj,join?:Obj):void=>{
     payload=redact(payload) as Obj;if(join)join=redact(join) as Obj;if(!trace)refuse('effect before capture','IO_ERROR');
     const size=bytes(String(payload.text));if(toolBytes+size>limits.tool_output_bytes)refuse('retained tool output ceiling reached','OUTPUT_LIMIT');
@@ -326,6 +334,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
         const factories=new Map<ExtensionId,ExtensionFactory>();
         if(observer)factories.set('millforge-tool-observer/v1',observer.factory);
         if(compaction)factories.set('pi-compaction/v1',compaction.factory);
+        if(mcp){await fs.mkdir(path.join(input.dir,'pi','mcp'),{mode:0o700});factories.set('pi-mcp-stdio/v1',mcp.extension(pi));}
         if(selects(extended,'pi-tool-search/v1'))factories.set('pi-tool-search/v1',pi.createToolSearchExtension());
         const loader=await loadExtensions(pi,path.join(input.dir,'pi'),factories);resources.getExtensions=()=>loader.getExtensions();resources.reload=()=>loader.reload();
       }
@@ -338,8 +347,9 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
       ({session}=await pi.createAgentSession({cwd:input.request.workspace!,agentDir:path.join(input.dir,'pi'),modelRuntime:runtime,model:binding.model,thinkingLevel:binding.thinkingLevel??'off',scopedModels:[{model:binding.model,thinkingLevel:binding.thinkingLevel??'off'}],tools:extended?[...initialTools(extended),...deferredTools(extended)]:codemode?[...loaded.profile.tools,'codemode']:loaded.profile.tools,customTools,resourceLoader:resources,sessionManager:pi.SessionManager.inMemory(input.request.workspace!),settingsManager:pi.SettingsManager.inMemory({retry:{enabled:false,maxRetries:0,provider:{maxRetries:0}},compaction:extended?.compaction?{enabled:true,reserveTokens:extended.compaction.reserve_tokens,keepRecentTokens:extended.compaction.keep_recent_tokens}:{enabled:false},cacheWarming:'off'},codemode||python||extended?{projectTrusted:false}:{})}));
       const scoped=session.scopedModels[0];if(successor&&(session.thinkingLevel!==binding.thinkingLevel||session.scopedModels.length!==1||!scoped||scoped.thinkingLevel!==binding.thinkingLevel||canonical(scoped.model as unknown as Obj)!==canonical(binding.model as unknown as Obj)))refuse('native session reasoning/model differs from admission','UNSUPPORTED_CAPABILITY');
       // Pi activates every allowed name at first. The deferred tools stay registered, but only a search may declare them.
+      if(mcp)await mcp.start(session);
       if(extended)session.setActiveToolsByName(initialTools(extended));
-      session.agent.toolExecution='sequential';names=session.getActiveToolNames();schemas=names.map(name=>({name,sha256:hash(canonical(session!.getToolDefinition(name)!.parameters as Json))}));prompt=session.systemPrompt;if(loaded.profile.schema==='millforge-profile/v3')declarations=codemodeDeclarations(session,loaded.profile);if(extended)declarations=extensionCapture(session,extended);
+      session.agent.toolExecution='sequential';names=session.getActiveToolNames();schemas=names.map(name=>({name,sha256:hash(canonical(session!.getToolDefinition(name)!.parameters as Json))}));prompt=session.systemPrompt;if(loaded.profile.schema==='millforge-profile/v3')declarations=codemodeDeclarations(session,loaded.profile);if(extended)declarations={...extensionCapture(session,extended),...(mcp?{mcp:mcp.capture() as unknown as Obj}:{})};
       const nativeBefore=session.agent.beforeToolCall,nativeAfter=session.agent.afterToolCall;
       if(pythonObserver)session.agent.beforeToolCall=async(ctx,s)=>{
         try{
@@ -405,7 +415,7 @@ export async function executeWorker(input:WorkerInput,signal:AbortSignal,getCred
     }
   }catch(error){problem=problem??binding?.query?.failure()??publicError(error);if(signal.aborted&&!codemode&&!python)problem=new MillforgeError('CANCELLED','invocation cancelled');else if(!codemode&&!python&&performance.now()>=deadline&&['IO_ERROR','CANCELLED','TIMEOUT','PROVIDER_ERROR'].includes(problem.code))problem=new MillforgeError('TIMEOUT','work deadline expired');controller.abort();}
   finally{clearTimeout(deadlineTimer);signal.removeEventListener('abort',cancel);await clean();}
-  if(!trace||!binding){const failure=problem??new MillforgeError('IO_ERROR','capture was not established');if(successor){await fs.rm(path.join(input.dir,'profile'),{recursive:true,force:true});await fs.rm(path.join(input.dir,'request.json'),{force:true});await fs.writeFile(path.join(input.dir,'diagnostic.json'),JSON.stringify({schema:'millforge-admission-diagnostic/v1',request_id:input.request.request_id,code:failure.code,message:failure.message})+'\n',{flag:'wx',mode:0o600});}throw failure;}
+  if(!trace||!binding){const failure=!toolClosed?new MillforgeError('CLOSURE_UNCERTAIN','an owned process is still running'):problem??new MillforgeError('IO_ERROR','capture was not established');if(successor){await fs.rm(path.join(input.dir,'profile'),{recursive:true,force:true});await fs.rm(path.join(input.dir,'request.json'),{force:true});await fs.writeFile(path.join(input.dir,'diagnostic.json'),JSON.stringify({schema:'millforge-admission-diagnostic/v1',request_id:input.request.request_id,code:failure.code,message:failure.message})+'\n',{flag:'wx',mode:0o600});}throw failure;}
   let spills:string[]=[];try{spills=await temporaryFiles(path.join(input.dir,'tmp'));if(python&&spills.length)refuse('Python run has unowned temporary files','CLOSURE_UNCERTAIN');let retained=toolBytes;for(const rel of spills){const file=path.join(input.dir,rel);if(codemode&&retained+(await fs.lstat(file)).size>limits.tool_output_bytes)refuse('retained spills exceed aggregate ceiling','OUTPUT_LIMIT');retained+=(await regularFile(file,limits.tool_output_bytes)).length;}if(retained>limits.tool_output_bytes)refuse('retained spills exceed aggregate ceiling','OUTPUT_LIMIT');}catch(error){if(codemode||python){problem??=publicError(error);if(publicError(error).code==='CLOSURE_UNCERTAIN')toolClosed=false;if(python)spills=[];}else{problem=publicError(error);toolClosed=false;}}
   if(guard&&!guard.closed)toolClosed=false;
   const closure:Closure={worker:'closed',tools:toolClosed&&pending.size===0&&(!guard||guard.recordsClosed)?'closed':'may_live',writers:'closed',inference:binding.inferenceReturned()?'response_returned':'disconnected_unknown',detached_effects:toolClosed?'none_observed':'unknown'};

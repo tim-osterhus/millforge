@@ -11,6 +11,7 @@
 - Add profile v8 and its v9 records for agents that select reviewed Pi extensions. The first is `pi-tool-search/v1`, which declares chosen native tools only after the model searches for them.
 - Add `millforge-tool-observer/v1`, which records repeated tool failures without changing a result or a request. `inspect` lists them.
 - Add `pi-compaction/v1`, which lets Pi summarize older messages in a finite run. Each summary request counts against the run's limits, and one request is kept for the answer. It is off by default.
+- Add `pi-mcp-stdio/v1`, which gives an agent one read-only tool of one local stdio MCP server. The profile pins the tool. A machine-local file, passed with `run --mcp-binding`, pins the program.
 - Bundle optimizer 0.1.3, paired with this version. Older records and campaigns remain readable.
 - Keep the source of both Python sidecars in the repository, with a script that rebuilds the released 0.2.2 archives. Their files have not changed.
 

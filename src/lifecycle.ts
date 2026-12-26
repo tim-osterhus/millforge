@@ -11,11 +11,12 @@ import {queryBridgeProtocol} from './contracts-v7.js';
 import {contextBridgeProtocol} from './contracts-v6.js';
 import {portableProfile} from './contracts-v9.js';
 import {loadPythonAdmission} from './python-r1-host.js';
+import {type AdmittedMcp,admitMcp} from './mcp-binding.js';
 import {admitRuntime,runtimeNeed,type RuntimeAdmission} from './runtime-admission.js';
 import {groupExists,signalGroup} from './process-group.js';
 export interface ExternalTool extends Obj {name:string;path:string;sha256:string;size:number;stat:Obj}
-export interface RunOptions {profile?:string;request:string;outputDir:string;env:NodeJS.ProcessEnv;signal?:AbortSignal;authHome?:string}
-export interface WorkerInput {dir:string;profileDir:string;request:Request;credential?:string;authHome?:string;tools:ExternalTool[];deadlineNs:string;startedAt:string;runtime:RuntimeAdmission;python?:{manifest:string;sha256:string;scratch:string}}
+export interface RunOptions {profile?:string;request:string;outputDir:string;env:NodeJS.ProcessEnv;signal?:AbortSignal;authHome?:string;mcpBinding?:string}
+export interface WorkerInput {dir:string;profileDir:string;request:Request;credential?:string;authHome?:string;tools:ExternalTool[];deadlineNs:string;startedAt:string;runtime:RuntimeAdmission;mcp?:AdmittedMcp;python?:{manifest:string;sha256:string;scratch:string}}
 export interface WorkerReply {draft:Result;spills:string[]}
 export async function executableIdentity(name:string,searchPath:string):Promise<ExternalTool>{
   for(const location of searchPath.split(path.delimiter).filter(Boolean)){
@@ -54,6 +55,7 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   const pythonAdmission=pythonProtocol
     ? await loadPythonAdmission(options.env.MILLFORGE_PYTHON_R1_MANIFEST,pythonProtocol)
     : undefined;
+  const mcp=await admitMcp(loaded.profile.schema==='millforge-profile/v8'?loaded.profile.mcp:undefined,options.mcpBinding,options.env);
   const tools:ExternalTool[]=[];const native=loaded.profile.schema==='millforge-profile/v8'?portableProfile(loaded.profile).tools:loaded.profile.tools;for(const name of [...new Set(native.filter(n=>n==='find'||n==='grep').map(n=>n==='find'?'fd':'rg'))].sort())tools.push(await executableIdentity(name,options.env.PATH??''));
   const credentialName=loaded.profile.schema==='millforge-profile/v1'?loaded.profile.model.credential_env:loaded.profile.model.auth.kind==='env'?loaded.profile.model.auth.name:null,credential=loaded.profile.schema==='millforge-profile/v1'&&credentialName!==null?options.env[credentialName]:undefined;if(loaded.profile.schema==='millforge-profile/v1'&&credentialName!==null&&!credential)refuse('selected credential is unavailable','AUTH_UNAVAILABLE');
   const selectedAuthHome=loaded.profile.schema!=='millforge-profile/v1'&&loaded.profile.model.auth.kind==='oauth'?authHome(options.authHome,options.env):undefined;
@@ -72,7 +74,7 @@ export async function runInvocation(options:RunOptions):Promise<Result>{
   const outer=setTimeout(()=>{failure=new MillforgeError('TIMEOUT','outer invocation deadline expired');signalGroup(child.pid,'SIGKILL');},Math.max(1,hardDeadline-performance.now()));
   try{
     await new Promise<void>((resolve,reject)=>{
-      child.on('message',(message:unknown)=>{const m=message as {ready?:boolean;credentialRequest?:boolean;reply?:WorkerReply;error?:{code:string;message?:string}};if(m.ready){const input:WorkerInput={dir,profileDir,request,tools,deadlineNs:(startedNs+BigInt((limits.elapsed_seconds-5)*1e9)).toString(),startedAt,runtime,...(credential===undefined?{}:{credential}),...(selectedAuthHome?{authHome:selectedAuthHome}:{}),...(python?{python}:{})};child.send(input);}else if(m.credentialRequest){const selected=requested||credentialName===null?undefined:options.env[credentialName];child.send({credentialReply:true,...(selected===undefined?{}:{credential:selected})});}else if(m.reply)reply=m.reply;else if(m.error){const code=choice(m.error.code,[...codes,...runtimeCodes]);failure=new MillforgeError(code,(runtimeCodes as readonly string[]).includes(code)&&m.error.message?m.error.message:'worker refused before capture');}});
+      child.on('message',(message:unknown)=>{const m=message as {ready?:boolean;credentialRequest?:boolean;reply?:WorkerReply;error?:{code:string;message?:string}};if(m.ready){const input:WorkerInput={dir,profileDir,request,tools,deadlineNs:(startedNs+BigInt((limits.elapsed_seconds-5)*1e9)).toString(),startedAt,runtime,...(credential===undefined?{}:{credential}),...(selectedAuthHome?{authHome:selectedAuthHome}:{}),...(python?{python}:{}),...(mcp?{mcp}:{})};child.send(input);}else if(m.credentialRequest){const selected=requested||credentialName===null?undefined:options.env[credentialName];child.send({credentialReply:true,...(selected===undefined?{}:{credential:selected})});}else if(m.reply)reply=m.reply;else if(m.error){const code=choice(m.error.code,[...codes,...runtimeCodes]);failure=new MillforgeError(code,(runtimeCodes as readonly string[]).includes(code)&&m.error.message?m.error.message:'worker refused before capture');}});
       child.once('error',reject);child.once('exit',(code)=>{if(code!==0&&!failure)failure=new MillforgeError('CLOSURE_UNCERTAIN','worker exited without normal closure');resolve();});
     });
   }catch(error){
