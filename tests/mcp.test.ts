@@ -159,7 +159,7 @@ describe('MCP servers that differ from the selection', () => {
     ['an early exit', {fault: {exit: true}}, 'the MCP server stopped while it was starting', 1],
     ['output that is not JSON', {fault: {garbage: true}}, 'the MCP server sent an answer that cannot be used', 1],
     ['a tool without a schema', {fault: {tool: {inputSchema: 'none'}}}, 'the MCP server sent an invalid tool list', 1],
-    ['no answer', {fault: {silent: true}, limits: {tool_timeout_seconds: 1}}, 'the MCP server did not offer its tools in time', 1],
+    ['no answer', {fault: {silent: true}, limits: {tool_timeout_seconds: 5}}, 'the MCP server did not offer its tools in time', 1],
     ['another server name', {binding: value => ({...value, server: 'bins'})}, 'the MCP binding is for another server', 0],
     ['no binding', {binding: () => undefined}, 'the MCP server parts needs a binding file (--mcp-binding)', 0],
     ['another executable', {binding: value => ({...value, command: {path: node, sha256: '0'.repeat(64)}})}, /differs from the MCP binding$/, 0],
@@ -298,7 +298,7 @@ describe('MCP results and connections', () => {
   }, 30000);
 
   it.each([{stubborn: true}, {child: true}])('ends a hanging call at the tool timeout, and every process with it: %o', async fault => {
-    const seen = await run({fault: {call: 'hang', ...fault}, limits: {tool_timeout_seconds: 1}});
+    const seen = await run({fault: {call: 'hang', ...fault}, limits: {tool_timeout_seconds: 5}});
     expect(seen.result).toMatchObject({status: 'timeout', diagnostic: {code: 'TIMEOUT'}, closure: {tools: 'closed'}, counts: {model_requests: 1}});
     expect(seen.server.filter(item => item.child).length).toBe('child' in fault ? 1 : 0);
     expect([seen.starts.length, seen.alive]).toEqual([1, []]);
